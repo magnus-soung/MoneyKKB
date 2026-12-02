@@ -1,6 +1,7 @@
 mod auth;
 mod supabase;
 
+use slint::Model;
 use slint::{ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -10,6 +11,7 @@ slint::include_modules!();
 
 #[derive(Clone)]
 struct Group {
+    id: String,
     name: String,
     members: Vec<String>,
 }
@@ -61,11 +63,12 @@ fn main() -> Result<(), slint::PlatformError> {
     // Store the authenticated user's session tokens in memory.
     let access_token = Arc::new(Mutex::new(None::<String>));
     let refresh_token = Arc::new(Mutex::new(None::<String>));
+    let user_id = Arc::new(Mutex::new(None::<String>));
 
     let ui = MainWindow::new()?;
 
     // Application data held in Rust.
-    let groups = Rc::new(RefCell::new(Vec::<Group>::new()));
+    let groups = Arc::new(Mutex::new(Vec::<Group>::new()));
 
     let selected_group = Rc::new(RefCell::new(None::<usize>));
 
@@ -97,7 +100,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
 
-            let mut records = groups.borrow_mut();
+            let mut records = groups.lock().unwrap();
 
             // Prevent duplicate group names.
             if records
@@ -112,6 +115,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             // The creator is automatically the first member.
             records.push(Group {
+                id: String::new(), // temporary: replaced when groups are saved to Supabase
                 name: name.clone(),
                 members: vec!["You".to_string()],
             });
@@ -134,39 +138,93 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // OPEN GROUP
-    ui.on_open_group({
+    // CREATE GROUP
+    ui.on_create_group({
+        let supabase = supabase.clone();
         let groups = groups.clone();
-        let selected_group = selected_group.clone();
-        let member_model = member_model.clone();
+        let access_token = access_token.clone();
+        let user_id = user_id.clone();
         let ui_weak = ui.as_weak();
 
-        move |index| {
-            if index < 0 {
+        move |input_name| {
+            let name = input_name.to_string().trim().to_owned();
+
+            if name.is_empty() {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_status("Please enter a group name.".into());
+                }
                 return;
             }
 
-            let index = index as usize;
+            // Prevent duplicate group names.
+            let duplicate = groups
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|group| group.name.eq_ignore_ascii_case(&name));
 
-            let selected = groups.borrow().get(index).cloned();
-
-            if let Some(group) = selected {
-                *selected_group.borrow_mut() = Some(index);
-
-                member_model.set_vec(
-                    group
-                        .members
-                        .iter()
-                        .cloned()
-                        .map(SharedString::from)
-                        .collect::<Vec<SharedString>>(),
-                );
-
+            if duplicate {
                 if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_selected_group_name(group.name.into());
-                    ui.set_status("Group members loaded.".into());
+                    ui.set_status("A group with that name already exists.".into());
                 }
+                return;
             }
+
+            // We need the real session token and the real Supabase user ID.
+            let token = access_token.lock().unwrap().clone();
+            let owner_id = user_id.lock().unwrap().clone();
+
+            let (Some(token), Some(owner_id)) = (token, owner_id) else {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_status("You are not logged in.".into());
+                }
+                return;
+            };
+
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_status("Saving group...".into());
+            }
+
+            let supabase = supabase.clone();
+            let groups = groups.clone();
+            let ui_weak = ui_weak.clone();
+
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let result = runtime.block_on(supabase.create_group(&token, &owner_id, &name));
+
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
+                    Ok(record) => {
+                        let mut records = groups.lock().unwrap();
+
+                        // Newest first, same order as when groups are loaded.
+                        records.insert(
+                            0,
+                            Group {
+                                id: record.id,
+                                name: record.name,
+                                members: Vec::new(), // members load in a later step
+                            },
+                        );
+
+                        let summaries = build_group_summaries(&records);
+                        drop(records);
+
+                        let model = ui.get_groups();
+                        if let Some(vec_model) =
+                            model.as_any().downcast_ref::<VecModel<GroupSummary>>()
+                        {
+                            vec_model.set_vec(summaries);
+                        }
+
+                        ui.set_show_create_form(false);
+                        ui.set_status("Group created and saved.".into());
+                    }
+                    Err(error) => {
+                        ui.set_status(format!("Could not save group: {}", error).into());
+                    }
+                });
+            });
         }
     });
 
@@ -192,7 +250,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             };
 
-            let mut records = groups.borrow_mut();
+            let mut records = groups.lock().unwrap();
 
             if group_index >= records.len() {
                 return;
@@ -252,7 +310,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             let member_index = member_index as usize;
 
-            let mut records = groups.borrow_mut();
+            let mut records = groups.lock().unwrap();
 
             if group_index >= records.len() || member_index >= records[group_index].members.len() {
                 return;
@@ -300,10 +358,12 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // USER LOGIN
     ui.on_login({
+        let groups = groups.clone();
         let supabase = supabase.clone();
         let ui_weak = ui.as_weak();
         let access_token = access_token.clone();
         let refresh_token = refresh_token.clone();
+        let user_id = user_id.clone();
 
         move |email, password| {
             let email = email.to_string();
@@ -325,6 +385,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui_weak = ui_weak.clone();
             let access_token = access_token.clone();
             let refresh_token = refresh_token.clone();
+            let user_id = user_id.clone();
+            let groups = groups.clone();
 
             std::thread::spawn(move || {
                 let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -337,11 +399,57 @@ fn main() -> Result<(), slint::PlatformError> {
                     match result {
                         Ok(response) => {
                             if let Some(token) = response.access_token {
+                                let token_for_groups = token.clone();
+
                                 *access_token.lock().unwrap() = Some(token);
                                 *refresh_token.lock().unwrap() = response.refresh_token;
+                                *user_id.lock().unwrap() = response.user.map(|user| user.id);
 
                                 ui.set_is_authenticated(true);
                                 ui.set_auth_status("Login successful!".into());
+                                ui.set_status("Loading your groups...".into());
+
+                                // Load this user's groups from Supabase on a background thread.
+                                let supabase = supabase.clone();
+                                let groups = groups.clone();
+                                let ui_weak = ui.as_weak();
+
+                                std::thread::spawn(move || {
+                                    let runtime = tokio::runtime::Runtime::new().unwrap();
+                                    let result =
+                                        runtime.block_on(supabase.get_groups(&token_for_groups));
+
+                                    let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
+                                        Ok(records) => {
+                                            let loaded: Vec<Group> = records
+                                                .into_iter()
+                                                .map(|record| Group {
+                                                    id: record.id,
+                                                    name: record.name,
+                                                    members: Vec::new(), // members are loaded in a later step
+                                                })
+                                                .collect();
+
+                                            let summaries = build_group_summaries(&loaded);
+                                            *groups.lock().unwrap() = loaded;
+
+                                            let model = ui.get_groups();
+                                            if let Some(vec_model) = model
+                                                .as_any()
+                                                .downcast_ref::<VecModel<GroupSummary>>()
+                                            {
+                                                vec_model.set_vec(summaries);
+                                            }
+
+                                            ui.set_status("Groups loaded.".into());
+                                        }
+                                        Err(error) => {
+                                            ui.set_status(
+                                                format!("Could not load groups: {}", error).into(),
+                                            );
+                                        }
+                                    });
+                                });
                             } else {
                                 ui.set_auth_status(
                                     "Please verify your email before logging in.".into(),

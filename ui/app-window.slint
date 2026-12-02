@@ -2,6 +2,7 @@ import { Button, ScrollView } from "std-widgets.slint";
 
 
 component InputField inherits Rectangle {
+    in property <InputType> input_type: InputType.text;
     in-out property <string> text: "";
     in property <string> placeholder: "";
 
@@ -37,6 +38,7 @@ component InputField inherits Rectangle {
         font-size: 14px;
         vertical-alignment: center;
         single-line: true;
+        input-type: root.input_type;
     }
 }
 
@@ -78,7 +80,7 @@ export component MainWindow inherits Window {
     callback logout();
 
 if !root.is_authenticated : VerticalLayout {
-    padding: 28px;
+    padding: 16px;
     alignment: center;
     spacing: 18px;
 
@@ -98,7 +100,7 @@ if !root.is_authenticated : VerticalLayout {
     }
 
     Rectangle {
-        height: 420px;
+        height: 480px;
         background: #FFFFFF;
         border-radius: 18px;
         border-width: 1px;
@@ -130,11 +132,13 @@ if !root.is_authenticated : VerticalLayout {
 
             password_input := InputField {
                 placeholder: "Password";
+                input_type: InputType.password;
                 text <=> root.auth_password;
             }
 
             if root.show_register : InputField {
                 placeholder: "Confirm password";
+                input_type: InputType.password;
                 text <=> root.confirm_password;
             }
 
@@ -165,16 +169,31 @@ if !root.is_authenticated : VerticalLayout {
                 wrap: word-wrap;
             }
 
-            Button {
-                text: root.show_register
-                    ? "Already have an account? Log in"
-                    : "New here? Create an account";
+            Rectangle {
+                height: 42px;
+                background: #E8F0FA;
+                border-radius: 8px;
 
-                clicked => {
-                    root.show_register = !root.show_register;
-                    root.auth_status = "";
-                    root.auth_password = "";
-                    root.confirm_password = "";
+                TouchArea {
+                    clicked => {
+                        root.show_register = !root.show_register;
+                        root.auth_status = "";
+                        root.auth_password = "";
+                        root.confirm_password = "";
+                    }
+                }
+
+                Text {
+                        text: root.show_register
+                        ? "Already have an account? Log in"
+                        : "New here? Create an account";
+                    color: #193957;
+                    font-size: 13px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width;
+                    height: parent.height;
                 }
             }
         }

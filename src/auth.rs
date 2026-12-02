@@ -1,4 +1,3 @@
-
 use crate::supabase::Supabase;
 use serde::{Deserialize, Serialize};
 
@@ -29,12 +28,9 @@ pub struct AuthUser {
 }
 
 impl Supabase {
-    pub async fn register(
-        &self,
-        email: &str,
-        password: &str,
-    ) -> Result<AuthResponse, String> {
-        let response = self.client
+    pub async fn register(&self, email: &str, password: &str) -> Result<AuthResponse, String> {
+        let response = self
+            .client
             .post(format!("{}/auth/v1/signup", self.url))
             .header("apikey", &self.key)
             .json(&SignUpRequest {
@@ -55,12 +51,9 @@ impl Supabase {
         serde_json::from_str(&body).map_err(|e| e.to_string())
     }
 
-    pub async fn login(
-        &self,
-        email: &str,
-        password: &str,
-    ) -> Result<AuthResponse, String> {
-        let response = self.client
+    pub async fn login(&self, email: &str, password: &str) -> Result<AuthResponse, String> {
+        let response = self
+            .client
             .post(format!("{}/auth/v1/token?grant_type=password", self.url))
             .header("apikey", &self.key)
             .json(&SignInRequest {
@@ -75,7 +68,7 @@ impl Supabase {
         let body = response.text().await.map_err(|e| e.to_string())?;
 
         if !status.is_success() {
-            return Err(body);
+            return Err(format!("Login failed (HTTP {}): {}", status, body));
         }
 
         serde_json::from_str(&body).map_err(|e| e.to_string())
