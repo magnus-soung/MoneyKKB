@@ -14,6 +14,7 @@ struct Group {
     id: String,
     name: String,
     members: Vec<String>,
+    member_count: usize,
 }
 
 // Convert our Rust records into data that Slint can display.
@@ -21,7 +22,7 @@ fn build_group_summaries(groups: &[Group]) -> Vec<GroupSummary> {
     groups
         .iter()
         .map(|group| {
-            let count = group.members.len();
+            let count = group.member_count;
 
             let summary = if count == 1 {
                 "1 member".to_string()
@@ -81,62 +82,6 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_current_members(ModelRc::from(member_model.clone()));
 
     ui.set_status("Prototype: group records are currently held in memory.".into());
-
-    // CREATE GROUP
-    ui.on_create_group({
-        let groups = groups.clone();
-        let selected_group = selected_group.clone();
-        let group_model = group_model.clone();
-        let member_model = member_model.clone();
-        let ui_weak = ui.as_weak();
-
-        move |input_name| {
-            let name = input_name.to_string().trim().to_owned();
-
-            if name.is_empty() {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_status("Please enter a group name.".into());
-                }
-                return;
-            }
-
-            let mut records = groups.lock().unwrap();
-
-            // Prevent duplicate group names.
-            if records
-                .iter()
-                .any(|group| group.name.eq_ignore_ascii_case(&name))
-            {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_status("A group with that name already exists.".into());
-                }
-                return;
-            }
-
-            // The creator is automatically the first member.
-            records.push(Group {
-                id: String::new(), // temporary: replaced when groups are saved to Supabase
-                name: name.clone(),
-                members: vec!["You".to_string()],
-            });
-
-            let new_index = records.len() - 1;
-
-            group_model.set_vec(build_group_summaries(&records));
-
-            member_model.set_vec(vec![SharedString::from("You")]);
-
-            *selected_group.borrow_mut() = Some(new_index);
-
-            drop(records);
-
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_selected_group_name(name.into());
-                ui.set_show_create_form(false);
-                ui.set_status("Group created successfully.".into());
-            }
-        }
-    });
 
     // CREATE GROUP
     ui.on_create_group({
@@ -204,6 +149,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 id: record.id,
                                 name: record.name,
                                 members: Vec::new(), // members load in a later step
+                                member_count: 1,
                             },
                         );
 
@@ -222,6 +168,111 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     Err(error) => {
                         ui.set_status(format!("Could not save group: {}", error).into());
+                    }
+                });
+            });
+        }
+    });
+
+    // OPEN GROUP
+    ui.on_open_group({
+        let supabase = supabase.clone();
+        let groups = groups.clone();
+        let access_token = access_token.clone();
+        let selected_group = selected_group.clone();
+        let member_model = member_model.clone();
+        let ui_weak = ui.as_weak();
+
+        move |index| {
+            if index < 0 {
+                return;
+            }
+
+            let index = index as usize;
+
+            let selected = groups.lock().unwrap().get(index).cloned();
+
+            let Some(group) = selected else {
+                return;
+            };
+
+            let Some(token) = access_token.lock().unwrap().clone() else {
+                return;
+            };
+
+            *selected_group.borrow_mut() = Some(index);
+            member_model.clear();
+
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_selected_group_name(group.name.clone().into());
+                ui.set_status("Loading members...".into());
+            }
+
+            let group_id = group.id.clone();
+            let group_name = group.name.clone();
+
+            let supabase = supabase.clone();
+            let groups = groups.clone();
+            let ui_weak = ui_weak.clone();
+
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let result = runtime.block_on(supabase.get_group_members(&token, &group_id));
+
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    // Ignore a late answer if another group was opened or this one was closed.
+                    if ui.get_selected_group_name().as_str() != group_name {
+                        return;
+                    }
+
+                    match result {
+                        Ok(members) => {
+                            let names: Vec<String> = members
+                                .iter()
+                                .map(|member| format!("{} ({})", member.display_name, member.role))
+                                .collect();
+
+                            // Remember the members so the group list shows the right count.
+                            let summaries = {
+                                let mut records = groups.lock().unwrap();
+
+                                if let Some(record) =
+                                    records.iter_mut().find(|record| record.id == group_id)
+                                {
+                                    record.members = names.clone();
+                                    record.member_count = names.len();
+                                }
+
+                                build_group_summaries(&records)
+                            };
+
+                            let members_model = ui.get_current_members();
+                            if let Some(vec_model) = members_model
+                                .as_any()
+                                .downcast_ref::<VecModel<SharedString>>()
+                            {
+                                vec_model.set_vec(
+                                    names
+                                        .iter()
+                                        .cloned()
+                                        .map(SharedString::from)
+                                        .collect::<Vec<SharedString>>(),
+                                );
+                            }
+
+                            let groups_model = ui.get_groups();
+                            if let Some(vec_model) = groups_model
+                                .as_any()
+                                .downcast_ref::<VecModel<GroupSummary>>()
+                            {
+                                vec_model.set_vec(summaries);
+                            }
+
+                            ui.set_status("Group members loaded.".into());
+                        }
+                        Err(error) => {
+                            ui.set_status(format!("Could not load members: {}", error).into());
+                        }
                     }
                 });
             });
@@ -270,6 +321,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
             records[group_index].members.push(name);
 
+            let count = records[group_index].members.len();
+            records[group_index].member_count = count;
+
             let members = records[group_index]
                 .members
                 .iter()
@@ -317,6 +371,9 @@ fn main() -> Result<(), slint::PlatformError> {
             }
 
             records[group_index].members.remove(member_index);
+
+            let count = records[group_index].members.len();
+            records[group_index].member_count = count;
 
             let members = records[group_index]
                 .members
@@ -416,17 +473,29 @@ fn main() -> Result<(), slint::PlatformError> {
 
                                 std::thread::spawn(move || {
                                     let runtime = tokio::runtime::Runtime::new().unwrap();
-                                    let result =
-                                        runtime.block_on(supabase.get_groups(&token_for_groups));
+                                    let result = runtime.block_on(async {
+                                        let records =
+                                            supabase.get_groups(&token_for_groups).await?;
+                                        let counts =
+                                            supabase.get_member_counts(&token_for_groups).await?;
+                                        Ok::<_, String>((records, counts))
+                                    });
 
                                     let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
-                                        Ok(records) => {
+                                        Ok((records, counts)) => {
                                             let loaded: Vec<Group> = records
                                                 .into_iter()
-                                                .map(|record| Group {
-                                                    id: record.id,
-                                                    name: record.name,
-                                                    members: Vec::new(), // members are loaded in a later step
+                                                .map(|record| {
+                                                    let member_count = counts
+                                                        .get(&record.id)
+                                                        .copied()
+                                                        .unwrap_or(0);
+                                                    Group {
+                                                        id: record.id,
+                                                        name: record.name,
+                                                        members: Vec::new(), // names load when a group is opened
+                                                        member_count,
+                                                    }
                                                 })
                                                 .collect();
 

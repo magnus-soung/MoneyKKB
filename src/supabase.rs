@@ -1,5 +1,6 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::env;
 
 #[derive(Clone)]
@@ -24,6 +25,33 @@ struct CreateGroupRequest {
     name: String,
     currency: String,
     created_by: String,
+}
+
+// One row of group_members, as stored in Supabase.
+#[derive(Deserialize)]
+struct MembershipRow {
+    user_id: String,
+    role: String,
+}
+
+// One row of profiles.
+#[derive(Deserialize)]
+struct ProfileRow {
+    id: String,
+    display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GroupIdRow {
+    group_id: String,
+}
+
+// A group member ready to show in the app.
+#[derive(Debug, Clone)]
+pub struct MemberRecord {
+    pub user_id: String,
+    pub role: String,
+    pub display_name: String,
 }
 
 impl Supabase {
@@ -123,5 +151,132 @@ impl Supabase {
         groups
             .pop()
             .ok_or_else(|| "Supabase did not return the created group.".to_string())
+    }
+
+    // LOAD GROUP MEMBERS
+    pub async fn get_group_members(
+        &self,
+        access_token: &str,
+        group_id: &str,
+    ) -> Result<Vec<MemberRecord>, String> {
+        // Step 1: who is in this group?
+        let response = self
+            .client
+            .get(format!(
+                "{}/rest/v1/group_members?select=user_id,role&group_id=eq.{}&order=joined_at.asc",
+                self.url, group_id
+            ))
+            .header("apikey", &self.key)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("Could not load members: {}", e))?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(format!(
+                "Loading members failed (HTTP {}): {}",
+                status, body
+            ));
+        }
+
+        let memberships: Vec<MembershipRow> =
+            serde_json::from_str(&body).map_err(|e| format!("Could not read members: {}", e))?;
+
+        if memberships.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Step 2: look up the display names of those users.
+        let ids = memberships
+            .iter()
+            .map(|member| member.user_id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let response = self
+            .client
+            .get(format!(
+                "{}/rest/v1/profiles?select=id,display_name&id=in.({})",
+                self.url, ids
+            ))
+            .header("apikey", &self.key)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("Could not load profiles: {}", e))?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(format!(
+                "Loading profiles failed (HTTP {}): {}",
+                status, body
+            ));
+        }
+
+        let profiles: Vec<ProfileRow> =
+            serde_json::from_str(&body).map_err(|e| format!("Could not read profiles: {}", e))?;
+
+        // Combine the two lists, keeping the membership order (owner first).
+        let members = memberships
+            .into_iter()
+            .map(|member| {
+                let display_name = profiles
+                    .iter()
+                    .find(|profile| profile.id == member.user_id)
+                    .and_then(|profile| profile.display_name.clone())
+                    .unwrap_or_else(|| "Unknown member".to_string());
+
+                MemberRecord {
+                    user_id: member.user_id,
+                    role: member.role,
+                    display_name,
+                }
+            })
+            .collect();
+
+        Ok(members)
+    }
+
+    // COUNT THE MEMBERS OF EVERY GROUP THE USER BELONGS TO
+    pub async fn get_member_counts(
+        &self,
+        access_token: &str,
+    ) -> Result<HashMap<String, usize>, String> {
+        let response = self
+            .client
+            .get(format!(
+                "{}/rest/v1/group_members?select=group_id",
+                self.url
+            ))
+            .header("apikey", &self.key)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("Could not load member counts: {}", e))?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(format!(
+                "Loading member counts failed (HTTP {}): {}",
+                status, body
+            ));
+        }
+
+        let rows: Vec<GroupIdRow> = serde_json::from_str(&body)
+            .map_err(|e| format!("Could not read member counts: {}", e))?;
+
+        let mut counts = HashMap::new();
+        for row in rows {
+            *counts.entry(row.group_id).or_insert(0) += 1;
+        }
+
+        Ok(counts)
     }
 }
