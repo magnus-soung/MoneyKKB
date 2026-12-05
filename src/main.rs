@@ -326,6 +326,85 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    // JOIN A GROUP WITH AN INVITE CODE
+    ui.on_join_group({
+        let supabase = supabase.clone();
+        let groups = groups.clone();
+        let access_token = access_token.clone();
+        let ui_weak = ui.as_weak();
+
+        move |input_code| {
+            let code = input_code.to_string().trim().to_lowercase();
+
+            if code.is_empty() {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_status("Please enter an invite code.".into());
+                }
+                return;
+            }
+
+            let Some(token) = access_token.lock().unwrap().clone() else {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_status("You are not logged in.".into());
+                }
+                return;
+            };
+
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_status("Joining group...".into());
+            }
+
+            let supabase = supabase.clone();
+            let groups = groups.clone();
+            let ui_weak = ui_weak.clone();
+
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+
+                // Join, then reload the group list and member counts.
+                let result = runtime.block_on(async {
+                    supabase.join_group_with_code(&token, &code).await?;
+                    let records = supabase.get_groups(&token).await?;
+                    let counts = supabase.get_member_counts(&token).await?;
+                    Ok::<_, String>((records, counts))
+                });
+
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
+                    Ok((records, counts)) => {
+                        let loaded: Vec<Group> = records
+                            .into_iter()
+                            .map(|record| {
+                                let member_count = counts.get(&record.id).copied().unwrap_or(0);
+                                Group {
+                                    id: record.id,
+                                    name: record.name,
+                                    members: Vec::new(),
+                                    member_count,
+                                }
+                            })
+                            .collect();
+
+                        let summaries = build_group_summaries(&loaded);
+                        *groups.lock().unwrap() = loaded;
+
+                        let model = ui.get_groups();
+                        if let Some(vec_model) =
+                            model.as_any().downcast_ref::<VecModel<GroupSummary>>()
+                        {
+                            vec_model.set_vec(summaries);
+                        }
+
+                        ui.set_show_join_form(false);
+                        ui.set_status("Joined group.".into());
+                    }
+                    Err(error) => {
+                        ui.set_status(format!("Could not join group: {}", error).into());
+                    }
+                });
+            });
+        }
+    });
+
     // ADD MEMBER
     ui.on_add_member({
         let groups = groups.clone();

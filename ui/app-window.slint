@@ -69,6 +69,7 @@ export component MainWindow inherits Window {
     in-out property <string> status: "Create your first group to get started.";
     in-out property <bool> show_create_form: false;
     in-out property <string> invite_code: "";
+    in-out property <bool> show_join_form: false;
 
     callback create_group(string);
     callback open_group(int);
@@ -76,6 +77,7 @@ export component MainWindow inherits Window {
     callback remove_member(int);
     callback close_group();
     callback create_invite();
+    callback join_group(string);
 
     callback login(string, string);
     callback register(string, string);
@@ -264,12 +266,26 @@ export component MainWindow inherits Window {
                     color: #172B46;
                 }
 
-                Button {
-                    text: "Create group";
-                    primary: true;
+                HorizontalLayout {
+                    spacing: 8px;
 
-                    clicked => {
-                        root.show_create_form = !root.show_create_form;
+                    Button {
+                        text: "Join group";
+
+                        clicked => {
+                            root.show_join_form = !root.show_join_form;
+                            root.show_create_form = false;
+                        }
+                    }
+
+                    Button {
+                        text: "Create group";
+                        primary: true;
+
+                        clicked => {
+                            root.show_create_form = !root.show_create_form;
+                            root.show_join_form = false;
+                        }
                     }
                 }
             }
@@ -310,6 +326,41 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.create_group(group_name_input.text);
                             group_name_input.text = "";
+                        }
+                    }
+                }
+            }
+
+            // Join group form
+            if root.show_join_form: Rectangle {
+                height: 170px;
+                background: #FFFFFF;
+                border-radius: 16px;
+                border-width: 1px;
+                border-color: #E1E8F0;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Join a group";
+                        font-size: 17px;
+                        font-weight: 700;
+                        color: #172B46;
+                    }
+
+                    join_code_input := InputField {
+                        placeholder: "Paste invite code";
+                    }
+
+                    Button {
+                        text: "Join";
+                        primary: true;
+
+                        clicked => {
+                            root.join_group(join_code_input.text);
+                            join_code_input.text = "";
                         }
                     }
                 }
