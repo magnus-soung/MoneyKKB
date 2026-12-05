@@ -205,6 +205,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_selected_group_name(group.name.clone().into());
+                ui.set_invite_code("".into());
                 ui.set_status("Loading members...".into());
             }
 
@@ -273,6 +274,52 @@ fn main() -> Result<(), slint::PlatformError> {
                         Err(error) => {
                             ui.set_status(format!("Could not load members: {}", error).into());
                         }
+                    }
+                });
+            });
+        }
+    });
+
+    // CREATE INVITE CODE
+    ui.on_create_invite({
+        let supabase = supabase.clone();
+        let groups = groups.clone();
+        let access_token = access_token.clone();
+        let selected_group = selected_group.clone();
+        let ui_weak = ui.as_weak();
+
+        move || {
+            let Some(index) = *selected_group.borrow() else {
+                return;
+            };
+
+            let group_id = match groups.lock().unwrap().get(index) {
+                Some(group) => group.id.clone(),
+                None => return,
+            };
+
+            let Some(token) = access_token.lock().unwrap().clone() else {
+                return;
+            };
+
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_status("Creating invite code...".into());
+            }
+
+            let supabase = supabase.clone();
+            let ui_weak = ui_weak.clone();
+
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let result = runtime.block_on(supabase.create_group_invite(&token, &group_id));
+
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
+                    Ok(code) => {
+                        ui.set_invite_code(code.into());
+                        ui.set_status("Invite code created. It works for 7 days.".into());
+                    }
+                    Err(error) => {
+                        ui.set_status(format!("Could not create invite: {}", error).into());
                     }
                 });
             });
@@ -408,6 +455,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_selected_group_name("".into());
+                ui.set_invite_code("".into());
                 ui.set_status("Select a group or create a new one.".into());
             }
         }

@@ -14,7 +14,7 @@ component InputField inherits Rectangle {
     clip: true;
 
     // Placeholder shown when the field is empty
-    if root.text == "" : Text {
+    if root.text == "": Text {
         x: 12px;
         y: 0px;
         width: parent.width - 24px;
@@ -68,143 +68,146 @@ export component MainWindow inherits Window {
     in-out property <string> selected_group_name: "";
     in-out property <string> status: "Create your first group to get started.";
     in-out property <bool> show_create_form: false;
+    in-out property <string> invite_code: "";
 
     callback create_group(string);
     callback open_group(int);
     callback add_member(string);
     callback remove_member(int);
     callback close_group();
+    callback create_invite();
 
     callback login(string, string);
     callback register(string, string);
     callback logout();
 
-if !root.is_authenticated : VerticalLayout {
-    padding: 16px;
-    alignment: center;
-    spacing: 18px;
+    if !root.is_authenticated: VerticalLayout {
+        padding: 16px;
+        alignment: center;
+        spacing: 18px;
 
-    Text {
-        text: "MoneyKKB";
-        font-size: 34px;
-        font-weight: 700;
-        color: #193957;
-        horizontal-alignment: center;
-    }
+        Text {
+            text: "MoneyKKB";
+            font-size: 34px;
+            font-weight: 700;
+            color: #193957;
+            horizontal-alignment: center;
+        }
 
-    Text {
-        text: "SHARED EXPENSES MADE SIMPLE";
-        font-size: 10px;
-        color: #718096;
-        horizontal-alignment: center;
-    }
+        Text {
+            text: "SHARED EXPENSES MADE SIMPLE";
+            font-size: 10px;
+            color: #718096;
+            horizontal-alignment: center;
+        }
 
-    Rectangle {
-        height: 480px;
-        background: #FFFFFF;
-        border-radius: 18px;
-        border-width: 1px;
-        border-color: #E1E8F0;
+        Rectangle {
+            height: 480px;
+            background: #FFFFFF;
+            border-radius: 18px;
+            border-width: 1px;
+            border-color: #E1E8F0;
 
-        VerticalLayout {
-            padding: 20px;
-            spacing: 14px;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
 
-            Text {
-                text: root.show_register ? "Create your account" : "Welcome back";
-                font-size: 22px;
-                font-weight: 700;
-                color: #172B46;
-            }
-
-            Text {
-                text: root.show_register
-                    ? "Join MoneyKKB and start sharing expenses."
-                    : "Log in to continue to your groups.";
-                font-size: 12px;
-                color: #718096;
-            }
-
-            email_input := InputField {
-                placeholder: "Email address";
-                text <=> root.auth_email;
-            }
-
-            password_input := InputField {
-                placeholder: "Password";
-                input_type: InputType.password;
-                text <=> root.auth_password;
-            }
-
-            if root.show_register : InputField {
-                placeholder: "Confirm password";
-                input_type: InputType.password;
-                text <=> root.confirm_password;
-            }
-
-            Button {
-                text: root.auth_loading
-                    ? "Please wait..."
-                    : (root.show_register ? "Create account" : "Log in");
-                primary: true;
-                enabled: !root.auth_loading;
-
-                clicked => {
-                    if root.show_register {
-                        if root.auth_password != root.confirm_password {
-                            root.auth_status = "Passwords do not match.";
-                        } else {
-                            root.register(root.auth_email, root.auth_password);
-                        }
-                    } else {
-                        root.login(root.auth_email, root.auth_password);
-                    }
+                Text {
+                    text: root.show_register ? "Create your account" : "Welcome back";
+                    font-size: 22px;
+                    font-weight: 700;
+                    color: #172B46;
                 }
-            }
 
-            Text {
-                text: root.auth_status;
-                color: #B45309;
-                font-size: 11px;
-                wrap: word-wrap;
-            }
+                Text {
+                    text: root.show_register
+                        ? "Join MoneyKKB and start sharing expenses."
+                        : "Log in to continue to your groups.";
+                    font-size: 12px;
+                    color: #718096;
+                }
 
-            Rectangle {
-                height: 42px;
-                background: #E8F0FA;
-                border-radius: 8px;
+                email_input := InputField {
+                    placeholder: "Email address";
+                    text <=> root.auth_email;
+                }
 
-                TouchArea {
+                password_input := InputField {
+                    placeholder: "Password";
+                    input_type: InputType.password;
+                    text <=> root.auth_password;
+                }
+
+                if root.show_register: InputField {
+                    placeholder: "Confirm password";
+                    input_type: InputType.password;
+                    text <=> root.confirm_password;
+                }
+
+                Button {
+                    text: root.auth_loading
+                        ? "Please wait..."
+                        : (root.show_register ? "Create account" : "Log in");
+                    primary: true;
+                    enabled: !root.auth_loading;
+
                     clicked => {
-                        root.show_register = !root.show_register;
-                        root.auth_status = "";
-                        root.auth_password = "";
-                        root.confirm_password = "";
+                        if root.show_register {
+                            if root.auth_password != root.confirm_password {
+                                root.auth_status = "Passwords do not match.";
+                            } else {
+                                root.register(root.auth_email, root.auth_password);
+                            }
+                        } else {
+                            root.login(root.auth_email, root.auth_password);
+                        }
                     }
                 }
 
                 Text {
+                    text: root.auth_status;
+                    color: #B45309;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 42px;
+                    background: #E8F0FA;
+                    border-radius: 8px;
+
+                    TouchArea {
+                        clicked => {
+                            root.show_register = !root.show_register;
+                            root.auth_status = "";
+                            root.auth_password = "";
+                            root.confirm_password = "";
+                        }
+                    }
+
+                    Text {
                         text: root.show_register
-                        ? "Already have an account? Log in"
-                        : "New here? Create an account";
-                    color: #193957;
-                    font-size: 13px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    width: parent.width;
-                    height: parent.height;
+                            ? "Already have an account? Log in"
+                            : "New here? Create an account";
+                        color: #193957;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: parent.width;
+                        height: parent.height;
+                    }
                 }
             }
         }
     }
-}
 
-if root.is_authenticated : VerticalLayout {
-    padding: 22px;
-    spacing: 14px;
+    if root.is_authenticated: VerticalLayout {
+        padding: 22px;
+        spacing: 14px;
+        alignment: start;
 
-    // Header
+        // Header
         HorizontalLayout {
             alignment: space-between;
             cross-axis-alignment: center;
@@ -246,8 +249,9 @@ if root.is_authenticated : VerticalLayout {
         }
 
         // GROUP LIST SCREEN
-        if root.selected_group_name == "" : VerticalLayout {
+        if root.selected_group_name == "": VerticalLayout {
             spacing: 14px;
+            alignment: start;
 
             HorizontalLayout {
                 alignment: space-between;
@@ -271,7 +275,7 @@ if root.is_authenticated : VerticalLayout {
             }
 
             // Create group form
-            if root.show_create_form : Rectangle {
+            if root.show_create_form: Rectangle {
                 height: 180px;
                 background: #FFFFFF;
                 border-radius: 16px;
@@ -312,7 +316,7 @@ if root.is_authenticated : VerticalLayout {
             }
 
             // Empty state
-            if root.groups.length == 0 : Rectangle {
+            if root.groups.length == 0: Rectangle {
                 height: 190px;
                 background: #FFFFFF;
                 border-radius: 16px;
@@ -341,13 +345,13 @@ if root.is_authenticated : VerticalLayout {
             }
 
             // Dynamic group list
-            if root.groups.length > 0 : ScrollView {
-                height: 500px;
+            if root.groups.length > 0: ScrollView {
+                height: 150px;
 
                 VerticalLayout {
                     spacing: 10px;
 
-                    for group[index] in root.groups : Rectangle {
+                    for group[index] in root.groups: Rectangle {
                         height: 82px;
                         background: #FFFFFF;
                         border-radius: 14px;
@@ -392,8 +396,9 @@ if root.is_authenticated : VerticalLayout {
         }
 
         // GROUP DETAILS SCREEN
-        if root.selected_group_name != "" : VerticalLayout {
+        if root.selected_group_name != "": VerticalLayout {
             spacing: 14px;
+            alignment: start;
 
             Button {
                 text: "Back to groups";
@@ -435,6 +440,60 @@ if root.is_authenticated : VerticalLayout {
                 }
             }
 
+            // Invite code
+            Rectangle {
+                height: 96px;
+                background: #FFFFFF;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: #E1E8F0;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: space-between;
+                        cross-axis-alignment: center;
+
+                        Text {
+                            text: "Invite people";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: #172B46;
+                        }
+
+                        Button {
+                            text: "Create invite code";
+                            primary: true;
+
+                            clicked => {
+                                root.create_invite();
+                            }
+                        }
+                    }
+
+                    if root.invite_code != "": Rectangle {
+                        height: 30px;
+                        background: #F4F6FA;
+                        border-radius: 8px;
+
+                        TextInput {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            text: root.invite_code;
+                            read-only: true;
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: #172B46;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
             HorizontalLayout {
                 alignment: space-between;
 
@@ -459,7 +518,7 @@ if root.is_authenticated : VerticalLayout {
                 VerticalLayout {
                     spacing: 8px;
 
-                    for member[index] in root.current_members : Rectangle {
+                    for member[index] in root.current_members: Rectangle {
                         height: 62px;
                         background: #FFFFFF;
                         border-radius: 12px;
@@ -495,7 +554,7 @@ if root.is_authenticated : VerticalLayout {
                                 color: #26364A;
                             }
 
-                            if index > 0 : Button {
+                            if index > 0: Button {
                                 text: "Remove";
                                 primary: true;
                                 width: 90px;
@@ -536,15 +595,15 @@ if root.is_authenticated : VerticalLayout {
                         border-width: 1px;
                         border-color: #CBD5E1;
 
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    cross-axis-alignment: center;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            cross-axis-alignment: center;
 
-                    new_member_input := InputField {
-                        placeholder: "Enter member name";
-                    }
-                }
+                            new_member_input := InputField {
+                                placeholder: "Enter member name";
+                            }
+                        }
                     }
 
                     Button {

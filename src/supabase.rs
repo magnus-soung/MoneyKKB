@@ -279,4 +279,73 @@ impl Supabase {
 
         Ok(counts)
     }
+
+    // CREATE AN INVITE CODE (group admins/owners only)
+    pub async fn create_group_invite(
+        &self,
+        access_token: &str,
+        group_id: &str,
+    ) -> Result<String, String> {
+        let body = format!(r#"{{"p_group_id":"{}","p_days":7}}"#, group_id);
+
+        let response = self
+            .client
+            .post(format!("{}/rest/v1/rpc/create_group_invite", self.url))
+            .header("apikey", &self.key)
+            .header("Content-Type", "application/json")
+            .bearer_auth(access_token)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("Could not create invite: {}", e))?;
+
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(error_message(&text));
+        }
+
+        serde_json::from_str::<String>(&text)
+            .map_err(|e| format!("Could not read invite code: {}", e))
+    }
+
+    // JOIN A GROUP WITH AN INVITE CODE
+    pub async fn join_group_with_code(
+        &self,
+        access_token: &str,
+        code: &str,
+    ) -> Result<String, String> {
+        let body = serde_json::json!({ "p_code": code }).to_string();
+
+        let response = self
+            .client
+            .post(format!("{}/rest/v1/rpc/join_group_with_code", self.url))
+            .header("apikey", &self.key)
+            .header("Content-Type", "application/json")
+            .bearer_auth(access_token)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("Could not join group: {}", e))?;
+
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(error_message(&text));
+        }
+
+        // The function returns the id of the group that was joined.
+        serde_json::from_str::<String>(&text)
+            .map_err(|e| format!("Could not read joined group: {}", e))
+    }
+}
+
+// Pulls the human-readable "message" out of a Supabase error body, if there is one.
+fn error_message(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("message")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| body.to_string())
 }
