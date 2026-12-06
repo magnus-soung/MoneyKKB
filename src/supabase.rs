@@ -54,6 +54,16 @@ pub struct MemberRecord {
     pub display_name: String,
 }
 
+// One expense of a group, as stored in Supabase. Amounts are whole centavos.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExpenseRecord {
+    pub id: String,
+    pub description: String,
+    pub amount_cents: i64,
+    pub paid_by: String,
+    pub created_at: String,
+}
+
 impl Supabase {
     pub fn new() -> Result<Self, String> {
         let env_path = env::current_dir().map_err(|e| e.to_string())?.join(".env");
@@ -377,6 +387,76 @@ impl Supabase {
         }
 
         Ok(())
+    }
+
+    // ADD AN EXPENSE (split equally between the given people)
+    pub async fn add_expense(
+        &self,
+        access_token: &str,
+        group_id: &str,
+        description: &str,
+        amount_cents: i64,
+        paid_by: &str,
+        split_users: &[String],
+    ) -> Result<String, String> {
+        let body = serde_json::json!({
+            "p_group_id": group_id,
+            "p_description": description,
+            "p_amount_cents": amount_cents,
+            "p_paid_by": paid_by,
+            "p_split_users": split_users,
+        })
+        .to_string();
+
+        let response = self
+            .client
+            .post(format!("{}/rest/v1/rpc/add_expense", self.url))
+            .header("apikey", &self.key)
+            .header("Content-Type", "application/json")
+            .bearer_auth(access_token)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("Could not add expense: {}", e))?;
+
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(error_message(&text));
+        }
+
+        // The function returns the id of the new expense.
+        serde_json::from_str::<String>(&text)
+            .map_err(|e| format!("Could not read the new expense: {}", e))
+    }
+
+    // LOAD A GROUP'S EXPENSES (newest first)
+    pub async fn get_expenses(
+        &self,
+        access_token: &str,
+        group_id: &str,
+    ) -> Result<Vec<ExpenseRecord>, String> {
+        let response = self
+            .client
+            .get(format!(
+                "{}/rest/v1/expenses?select=id,description,amount_cents,paid_by,created_at&group_id=eq.{}&order=created_at.desc",
+                self.url, group_id
+            ))
+            .header("apikey", &self.key)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("Could not load expenses: {}", e))?;
+
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(error_message(&text));
+        }
+
+        serde_json::from_str(&text).map_err(|e| format!("Could not read expenses: {}", e))
     }
 }
 

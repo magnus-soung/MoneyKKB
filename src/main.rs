@@ -1,4 +1,5 @@
 mod auth;
+mod money;
 mod supabase;
 
 use slint::Model;
@@ -208,6 +209,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_selected_group_name(group.name.clone().into());
                 ui.set_invite_code("".into());
+                ui.set_details_tab(0);
                 ui.set_status("Loading members...".into());
             }
 

@@ -69,6 +69,7 @@ export component MainWindow inherits Window {
     in-out property <string> status: "Create your first group to get started.";
     in-out property <bool> show_create_form: false;
     in-out property <string> invite_code: "";
+    in-out property <int> details_tab: 0;
     in-out property <bool> show_join_form: false;
 
     callback create_group(string);
@@ -490,8 +491,36 @@ export component MainWindow inherits Window {
                 }
             }
 
+            HorizontalLayout {
+                spacing: 8px;
+
+                Button {
+                    text: "Members";
+                    primary: root.details_tab == 0;
+
+                    clicked => {
+                        root.details_tab = 0;
+                    }
+                }
+
+                Button {
+                    text: "Expenses";
+                    primary: root.details_tab == 1;
+
+                    clicked => {
+                        root.details_tab = 1;
+                    }
+                }
+            }
+
+            if root.details_tab == 1 : Text {
+                text: "Expenses are coming next.";
+                font-size: 13px;
+                color: #718096;
+            }
+
             // Invite code
-            Rectangle {
+            if root.details_tab == 0 : Rectangle {
                 height: 96px;
                 background: #FFFFFF;
                 border-radius: 14px;
@@ -544,7 +573,7 @@ export component MainWindow inherits Window {
                 }
             }
 
-            HorizontalLayout {
+            if root.details_tab == 0 : HorizontalLayout {
                 alignment: space-between;
 
                 Text {
@@ -562,7 +591,7 @@ export component MainWindow inherits Window {
             }
 
             // Member list
-            ScrollView {
+            if root.details_tab == 0 : ScrollView {
                 height: 210px;
 
                 VerticalLayout {
