@@ -340,6 +340,44 @@ impl Supabase {
         serde_json::from_str::<String>(&text)
             .map_err(|e| format!("Could not read joined group: {}", e))
     }
+
+    // REMOVE A MEMBER FROM A GROUP (group admins/owners only, regular members only)
+    pub async fn remove_group_member(
+        &self,
+        access_token: &str,
+        group_id: &str,
+        user_id: &str,
+    ) -> Result<(), String> {
+        let response = self
+            .client
+            .delete(format!(
+                "{}/rest/v1/group_members?group_id=eq.{}&user_id=eq.{}",
+                self.url, group_id, user_id
+            ))
+            .header("apikey", &self.key)
+            // Ask Supabase to return the rows it deleted so we can tell if anything happened.
+            .header("Prefer", "return=representation")
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("Could not remove member: {}", e))?;
+
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(error_message(&text));
+        }
+
+        let deleted: Vec<serde_json::Value> = serde_json::from_str(&text)
+            .map_err(|e| format!("Could not read the removal result: {}", e))?;
+
+        if deleted.is_empty() {
+            return Err("Only group admins can remove regular members.".to_string());
+        }
+
+        Ok(())
+    }
 }
 
 // Pulls the human-readable "message" out of a Supabase error body, if there is one.

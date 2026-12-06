@@ -14,6 +14,7 @@ struct Group {
     id: String,
     name: String,
     members: Vec<String>,
+    member_ids: Vec<String>,
     member_count: usize,
 }
 
@@ -149,6 +150,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 id: record.id,
                                 name: record.name,
                                 members: Vec::new(), // members load in a later step
+                                member_ids: Vec::new(),
                                 member_count: 1,
                             },
                         );
@@ -233,6 +235,11 @@ fn main() -> Result<(), slint::PlatformError> {
                                 .map(|member| format!("{} ({})", member.display_name, member.role))
                                 .collect();
 
+                            let ids: Vec<String> = members
+                                .iter()
+                                .map(|member| member.user_id.clone())
+                                .collect();
+
                             // Remember the members so the group list shows the right count.
                             let summaries = {
                                 let mut records = groups.lock().unwrap();
@@ -241,6 +248,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     records.iter_mut().find(|record| record.id == group_id)
                                 {
                                     record.members = names.clone();
+                                    record.member_ids = ids;
                                     record.member_count = names.len();
                                 }
 
@@ -379,6 +387,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     id: record.id,
                                     name: record.name,
                                     members: Vec::new(),
+                                    member_ids: Vec::new(),
                                     member_count,
                                 }
                             })
@@ -407,52 +416,112 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // REMOVE MEMBER
     ui.on_remove_member({
+        let supabase = supabase.clone();
         let groups = groups.clone();
+        let access_token = access_token.clone();
         let selected_group = selected_group.clone();
-        let member_model = member_model.clone();
-        let group_model = group_model.clone();
         let ui_weak = ui.as_weak();
 
         move |member_index| {
-            // Never allow removal of the group creator.
+            // The first row is the group creator and can never be removed.
             if member_index <= 0 {
                 return;
             }
+
+            let member_index = member_index as usize;
 
             let Some(group_index) = *selected_group.borrow() else {
                 return;
             };
 
-            let member_index = member_index as usize;
+            let (group_id, group_name, member_id) = {
+                let records = groups.lock().unwrap();
 
-            let mut records = groups.lock().unwrap();
+                let Some(group) = records.get(group_index) else {
+                    return;
+                };
+                let Some(member_id) = group.member_ids.get(member_index) else {
+                    return;
+                };
 
-            if group_index >= records.len() || member_index >= records[group_index].members.len() {
+                (group.id.clone(), group.name.clone(), member_id.clone())
+            };
+
+            let Some(token) = access_token.lock().unwrap().clone() else {
                 return;
-            }
-
-            records[group_index].members.remove(member_index);
-
-            let count = records[group_index].members.len();
-            records[group_index].member_count = count;
-
-            let members = records[group_index]
-                .members
-                .iter()
-                .cloned()
-                .map(SharedString::from)
-                .collect::<Vec<_>>();
-
-            let summaries = build_group_summaries(&records);
-
-            drop(records);
-
-            member_model.set_vec(members);
-            group_model.set_vec(summaries);
+            };
 
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_status("Member removed successfully.".into());
+                ui.set_status("Removing member...".into());
             }
+
+            let supabase = supabase.clone();
+            let groups = groups.clone();
+            let ui_weak = ui_weak.clone();
+
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let result =
+                    runtime.block_on(supabase.remove_group_member(&token, &group_id, &member_id));
+
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
+                    Ok(()) => {
+                        let (names, summaries) = {
+                            let mut records = groups.lock().unwrap();
+
+                            if let Some(group) = records.iter_mut().find(|g| g.id == group_id) {
+                                if let Some(position) =
+                                    group.member_ids.iter().position(|id| *id == member_id)
+                                {
+                                    group.member_ids.remove(position);
+                                    if position < group.members.len() {
+                                        group.members.remove(position);
+                                    }
+                                }
+                                group.member_count = group.members.len();
+                            }
+
+                            let names = records
+                                .iter()
+                                .find(|g| g.id == group_id)
+                                .map(|g| g.members.clone())
+                                .unwrap_or_default();
+
+                            (names, build_group_summaries(&records))
+                        };
+
+                        // Only refresh the member list if this group is still open.
+                        if ui.get_selected_group_name().as_str() == group_name {
+                            let members_model = ui.get_current_members();
+                            if let Some(vec_model) = members_model
+                                .as_any()
+                                .downcast_ref::<VecModel<SharedString>>()
+                            {
+                                vec_model.set_vec(
+                                    names
+                                        .iter()
+                                        .cloned()
+                                        .map(SharedString::from)
+                                        .collect::<Vec<SharedString>>(),
+                                );
+                            }
+                        }
+
+                        let groups_model = ui.get_groups();
+                        if let Some(vec_model) = groups_model
+                            .as_any()
+                            .downcast_ref::<VecModel<GroupSummary>>()
+                        {
+                            vec_model.set_vec(summaries);
+                        }
+
+                        ui.set_status("Member removed.".into());
+                    }
+                    Err(error) => {
+                        ui.set_status(format!("Could not remove member: {}", error).into());
+                    }
+                });
+            });
         }
     });
 
@@ -556,6 +625,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                                         id: record.id,
                                                         name: record.name,
                                                         members: Vec::new(), // names load when a group is opened
+                                                        member_ids: Vec::new(),
                                                         member_count,
                                                     }
                                                 })
