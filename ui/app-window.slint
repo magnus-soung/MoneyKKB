@@ -43,6 +43,36 @@ component InputField inherits Rectangle {
 }
 
 
+component PillButton inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> primary: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.primary ? #C9BD9C : #CBD5E1;
+    background: root.primary
+        ? (touch.has-hover ? #BFB28F : #C9BD9C)
+        : (touch.has-hover ? #EEF2F7 : #FFFFFF);
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        color: #172B46;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 export struct ExpenseSummary {
     description: string,
     amount_text: string,
@@ -287,8 +317,9 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
 
-                    Button {
+                    PillButton {
                         text: "Join group";
+                        width: 110px;
 
                         clicked => {
                             root.show_join_form = !root.show_join_form;
@@ -512,8 +543,9 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 spacing: 8px;
 
-                Button {
+                PillButton {
                     text: "Members";
+                    horizontal-stretch: 1;
                     primary: root.details_tab == 0;
 
                     clicked => {
@@ -521,8 +553,9 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                Button {
+                PillButton {
                     text: "Expenses";
+                    horizontal-stretch: 1;
                     primary: root.details_tab == 1;
 
                     clicked => {
@@ -531,8 +564,9 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                Button {
+                PillButton {
                     text: "Balances";
+                    horizontal-stretch: 1;
                     primary: root.details_tab == 2;
 
                     clicked => {
