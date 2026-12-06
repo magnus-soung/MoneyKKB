@@ -49,6 +49,11 @@ export struct ExpenseSummary {
     paid_text: string,
 }
 
+export struct BalanceSummary {
+    text: string,
+    kind: int,
+}
+
 export struct GroupSummary {
     name: string,
     member_summary_text: string,
@@ -77,6 +82,7 @@ export component MainWindow inherits Window {
     in-out property <string> invite_code: "";
     in-out property <int> details_tab: 0;
     in-out property <[ExpenseSummary]> expenses: [];
+    in-out property <[BalanceSummary]> balances: [];
     in-out property <string> expense_description: "";
     in-out property <string> expense_amount: "";
     in-out property <bool> show_join_form: false;
@@ -87,6 +93,7 @@ export component MainWindow inherits Window {
     callback close_group();
     callback create_invite();
     callback load_expenses();
+    callback load_balances();
     callback add_expense(string, string);
     callback join_group(string);
 
@@ -523,6 +530,16 @@ export component MainWindow inherits Window {
                         root.load_expenses();
                     }
                 }
+
+                Button {
+                    text: "Balances";
+                    primary: root.details_tab == 2;
+
+                    clicked => {
+                        root.details_tab = 2;
+                        root.load_balances();
+                    }
+                }
             }
 
             if root.details_tab == 1: Rectangle {
@@ -621,6 +638,49 @@ export component MainWindow inherits Window {
                                 font-weight: 700;
                                 color: #172B46;
                                 horizontal-alignment: right;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.details_tab == 2 : Text {
+                text: "Who owes what";
+                font-size: 17px;
+                font-weight: 700;
+                color: #172B46;
+            }
+
+            if root.details_tab == 2 && root.balances.length == 0 : Text {
+                text: "No balances yet.";
+                font-size: 13px;
+                color: #718096;
+            }
+
+            if root.details_tab == 2 : ScrollView {
+                height: 300px;
+
+                VerticalLayout {
+                    spacing: 8px;
+
+                    for balance in root.balances : Rectangle {
+                        height: 52px;
+                        background: #FFFFFF;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: #E1E8F0;
+
+                        HorizontalLayout {
+                            padding: 12px;
+                            cross-axis-alignment: center;
+
+                            Text {
+                                text: balance.text;
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: balance.kind > 0 ? #1E7B4F : (balance.kind < 0 ? #B42318 : #26364A);
+                                vertical-alignment: center;
+                                overflow: elide;
                             }
                         }
                     }

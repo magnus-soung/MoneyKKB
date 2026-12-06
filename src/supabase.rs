@@ -64,6 +64,13 @@ pub struct ExpenseRecord {
     pub created_at: String,
 }
 
+// One person's share of an expense. Amounts are whole centavos.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SplitRecord {
+    pub user_id: String,
+    pub amount_cents: i64,
+}
+
 impl Supabase {
     pub fn new() -> Result<Self, String> {
         let env_path = env::current_dir().map_err(|e| e.to_string())?.join(".env");
@@ -457,6 +464,34 @@ impl Supabase {
         }
 
         serde_json::from_str(&text).map_err(|e| format!("Could not read expenses: {}", e))
+    }
+
+    // LOAD EVERY PERSON'S SHARE OF EVERY EXPENSE IN A GROUP
+    pub async fn get_group_splits(
+        &self,
+        access_token: &str,
+        group_id: &str,
+    ) -> Result<Vec<SplitRecord>, String> {
+        let response = self
+            .client
+            .get(format!(
+                "{}/rest/v1/expense_splits?select=user_id,amount_cents&group_id=eq.{}",
+                self.url, group_id
+            ))
+            .header("apikey", &self.key)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("Could not load splits: {}", e))?;
+
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(error_message(&text));
+        }
+
+        serde_json::from_str(&text).map_err(|e| format!("Could not read splits: {}", e))
     }
 }
 

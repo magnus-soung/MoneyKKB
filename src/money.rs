@@ -1,4 +1,5 @@
 // Money helpers. All amounts are whole centavos (250.50 pesos = 25050), never floating point.
+use std::collections::HashMap;
 
 /// Turns text typed by a person, like "250" or "250.50", into centavos.
 pub fn parse_pesos_to_cents(input: &str) -> Result<i64, String> {
@@ -49,6 +50,26 @@ pub fn format_cents(cents: i64) -> String {
     format!("{}{}.{:02}", sign, absolute / 100, absolute % 100)
 }
 
+/// Net balance per person in centavos.
+/// Positive = the group owes them money, negative = they owe the group.
+/// `expenses` holds (who paid, amount) and `splits` holds (who owes, amount).
+pub fn compute_balances(
+    expenses: &[(String, i64)],
+    splits: &[(String, i64)],
+) -> HashMap<String, i64> {
+    let mut balances: HashMap<String, i64> = HashMap::new();
+
+    for (payer, amount) in expenses {
+        *balances.entry(payer.clone()).or_insert(0) += amount;
+    }
+
+    for (person, share) in splits {
+        *balances.entry(person.clone()).or_insert(0) -= share;
+    }
+
+    balances
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +114,38 @@ mod tests {
         assert_eq!(format_cents(5), "0.05");
         assert_eq!(format_cents(100), "1.00");
         assert_eq!(format_cents(-150), "-1.50");
+    }
+
+    #[test]
+    fn balances_for_one_equal_split() {
+        // A paid 100.00, split equally between A and B.
+        let expenses = vec![("A".to_string(), 10000)];
+        let splits = vec![("A".to_string(), 5000), ("B".to_string(), 5000)];
+
+        let balances = compute_balances(&expenses, &splits);
+
+        assert_eq!(balances["A"], 5000);
+        assert_eq!(balances["B"], -5000);
+    }
+
+    #[test]
+    fn balances_always_add_up_to_zero() {
+        // A paid 100.00 split three ways (33.34 / 33.33 / 33.33),
+        // then B paid 30.00 split between A and C.
+        let expenses = vec![("A".to_string(), 10000), ("B".to_string(), 3000)];
+        let splits = vec![
+            ("A".to_string(), 3334),
+            ("B".to_string(), 3333),
+            ("C".to_string(), 3333),
+            ("A".to_string(), 1500),
+            ("C".to_string(), 1500),
+        ];
+
+        let balances = compute_balances(&expenses, &splits);
+
+        assert_eq!(balances.values().sum::<i64>(), 0);
+        assert_eq!(balances["A"], 5166);
+        assert_eq!(balances["B"], -333);
+        assert_eq!(balances["C"], -4833);
     }
 }
