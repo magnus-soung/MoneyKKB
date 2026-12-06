@@ -43,6 +43,12 @@ component InputField inherits Rectangle {
 }
 
 
+export struct ExpenseSummary {
+    description: string,
+    amount_text: string,
+    paid_text: string,
+}
+
 export struct GroupSummary {
     name: string,
     member_summary_text: string,
@@ -70,6 +76,9 @@ export component MainWindow inherits Window {
     in-out property <bool> show_create_form: false;
     in-out property <string> invite_code: "";
     in-out property <int> details_tab: 0;
+    in-out property <[ExpenseSummary]> expenses: [];
+    in-out property <string> expense_description: "";
+    in-out property <string> expense_amount: "";
     in-out property <bool> show_join_form: false;
 
     callback create_group(string);
@@ -77,6 +86,8 @@ export component MainWindow inherits Window {
     callback remove_member(int);
     callback close_group();
     callback create_invite();
+    callback load_expenses();
+    callback add_expense(string, string);
     callback join_group(string);
 
     callback login(string, string);
@@ -509,18 +520,115 @@ export component MainWindow inherits Window {
 
                     clicked => {
                         root.details_tab = 1;
+                        root.load_expenses();
+                    }
+                }
+            }
+
+            if root.details_tab == 1: Rectangle {
+                height: 240px;
+                background: #FFFFFF;
+                border-radius: 16px;
+                border-width: 1px;
+                border-color: #E1E8F0;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Add an expense";
+                        font-size: 17px;
+                        font-weight: 700;
+                        color: #172B46;
+                    }
+
+                    InputField {
+                        placeholder: "What was it for? (e.g. Dinner)";
+                        text <=> root.expense_description;
+                    }
+
+                    InputField {
+                        placeholder: "Amount in pesos (e.g. 250.50)";
+                        text <=> root.expense_amount;
+                    }
+
+                    Button {
+                        text: "Add expense";
+                        primary: true;
+
+                        clicked => {
+                            root.add_expense(root.expense_description, root.expense_amount);
+                        }
                     }
                 }
             }
 
             if root.details_tab == 1 : Text {
-                text: "Expenses are coming next.";
+                text: "Recent expenses";
+                font-size: 17px;
+                font-weight: 700;
+                color: #172B46;
+            }
+
+            if root.details_tab == 1 && root.expenses.length == 0 : Text {
+                text: "No expenses yet.";
                 font-size: 13px;
                 color: #718096;
             }
 
+            if root.details_tab == 1 : ScrollView {
+                height: 170px;
+
+                VerticalLayout {
+                    spacing: 8px;
+
+                    for expense in root.expenses : Rectangle {
+                        height: 56px;
+                        background: #FFFFFF;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: #E1E8F0;
+
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+
+                                Text {
+                                    text: expense.description;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    color: #26364A;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: expense.paid_text;
+                                    font-size: 11px;
+                                    color: #718096;
+                                    overflow: elide;
+                                }
+                            }
+
+                            Text {
+                                text: expense.amount_text;
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: #172B46;
+                                horizontal-alignment: right;
+                            }
+                        }
+                    }
+                }
+            }
+
             // Invite code
-            if root.details_tab == 0 : Rectangle {
+            if root.details_tab == 0: Rectangle {
                 height: 96px;
                 background: #FFFFFF;
                 border-radius: 14px;
@@ -573,7 +681,7 @@ export component MainWindow inherits Window {
                 }
             }
 
-            if root.details_tab == 0 : HorizontalLayout {
+            if root.details_tab == 0: HorizontalLayout {
                 alignment: space-between;
 
                 Text {
@@ -591,7 +699,7 @@ export component MainWindow inherits Window {
             }
 
             // Member list
-            if root.details_tab == 0 : ScrollView {
+            if root.details_tab == 0: ScrollView {
                 height: 210px;
 
                 VerticalLayout {
