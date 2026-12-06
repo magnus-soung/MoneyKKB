@@ -71,6 +71,14 @@ pub struct SplitRecord {
     pub amount_cents: i64,
 }
 
+// A payment from one member to another. Amounts are whole centavos.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SettlementRecord {
+    pub from_user: String,
+    pub to_user: String,
+    pub amount_cents: i64,
+}
+
 impl Supabase {
     pub fn new() -> Result<Self, String> {
         let env_path = env::current_dir().map_err(|e| e.to_string())?.join(".env");
@@ -93,7 +101,7 @@ impl Supabase {
     pub async fn test_connection(&self) -> Result<(), String> {
         let response = self
             .client
-            .get(format!("{}/rest/v1/", self.url))
+            .get(format!("{}/auth/v1/health", self.url))
             .header("apikey", &self.key)
             .send()
             .await
@@ -492,6 +500,134 @@ impl Supabase {
         }
 
         serde_json::from_str(&text).map_err(|e| format!("Could not read splits: {}", e))
+    }
+
+
+    // Calls a database function (RPC) and returns the response text.
+    async fn call_rpc(
+        &self,
+        access_token: &str,
+        function: &str,
+        body: serde_json::Value,
+    ) -> Result<String, String> {
+        let response = self
+            .client
+            .post(format!("{}/rest/v1/rpc/{}", self.url, function))
+            .header("apikey", &self.key)
+            .header("Content-Type", "application/json")
+            .bearer_auth(access_token)
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(error_message(&text));
+        }
+
+        Ok(text)
+    }
+
+    // RECORD A PAYMENT BETWEEN TWO MEMBERS
+    pub async fn add_settlement(
+        &self,
+        access_token: &str,
+        group_id: &str,
+        from_user: &str,
+        to_user: &str,
+        amount_cents: i64,
+    ) -> Result<(), String> {
+        self.call_rpc(
+            access_token,
+            "add_settlement",
+            serde_json::json!({
+                "p_group_id": group_id,
+                "p_from": from_user,
+                "p_to": to_user,
+                "p_amount_cents": amount_cents,
+            }),
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    // LOAD EVERY PAYMENT OF A GROUP
+    pub async fn get_settlements(
+        &self,
+        access_token: &str,
+        group_id: &str,
+    ) -> Result<Vec<SettlementRecord>, String> {
+        let response = self
+            .client
+            .get(format!(
+                "{}/rest/v1/settlements?select=from_user,to_user,amount_cents&group_id=eq.{}",
+                self.url, group_id
+            ))
+            .header("apikey", &self.key)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("Could not load payments: {}", e))?;
+
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(error_message(&text));
+        }
+
+        serde_json::from_str(&text).map_err(|e| format!("Could not read payments: {}", e))
+    }
+
+    // DELETE AN EXPENSE (the person who added it, or a group admin)
+    pub async fn delete_expense(
+        &self,
+        access_token: &str,
+        expense_id: &str,
+    ) -> Result<(), String> {
+        self.call_rpc(
+            access_token,
+            "delete_expense",
+            serde_json::json!({ "p_expense_id": expense_id }),
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    // REVOKE EVERY ACTIVE INVITE CODE OF A GROUP (admins only)
+    pub async fn revoke_group_invites(
+        &self,
+        access_token: &str,
+        group_id: &str,
+    ) -> Result<i64, String> {
+        let text = self
+            .call_rpc(
+                access_token,
+                "revoke_group_invites",
+                serde_json::json!({ "p_group_id": group_id }),
+            )
+            .await?;
+
+        text.trim()
+            .parse::<i64>()
+            .map_err(|e| format!("Could not read the result: {}", e))
+    }
+
+    // LEAVE A GROUP
+    pub async fn leave_group(&self, access_token: &str, group_id: &str) -> Result<(), String> {
+        self.call_rpc(
+            access_token,
+            "leave_group",
+            serde_json::json!({ "p_group_id": group_id }),
+        )
+        .await?;
+
+        Ok(())
     }
 }
 

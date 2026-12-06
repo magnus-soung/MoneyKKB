@@ -1,4 +1,5 @@
 mod auth;
+mod extras;
 mod money;
 mod supabase;
 
@@ -210,6 +211,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_selected_group_name(group.name.clone().into());
                 ui.set_invite_code("".into());
                 ui.set_details_tab(0);
+                ui.set_payer_index(-1);
+                ui.set_recipient_index(0);
+                ui.set_settle_amount("".into());
+                ui.set_pending_delete_id("".into());
+                ui.set_leave_pending(false);
                 ui.set_expenses(ModelRc::default());
                 ui.set_balances(ModelRc::default());
                 ui.set_status("Loading members...".into());
@@ -418,302 +424,21 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // ADD AN EXPENSE (paid by the logged-in user, split equally between all members)
-    ui.on_add_expense({
-        let supabase = supabase.clone();
-        let groups = groups.clone();
-        let access_token = access_token.clone();
-        let user_id = user_id.clone();
-        let selected_group = selected_group.clone();
-        let ui_weak = ui.as_weak();
-
-        move |input_description, input_amount| {
-            let description = input_description.to_string().trim().to_string();
-
-            if description.is_empty() || description.chars().count() > 100 {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_status("The description must be 1 to 100 characters.".into());
-                }
-                return;
-            }
-
-            let amount_cents = match money::parse_pesos_to_cents(&input_amount.to_string()) {
-                Ok(cents) => cents,
-                Err(message) => {
-                    if let Some(ui) = ui_weak.upgrade() {
-                        ui.set_status(message.into());
-                    }
-                    return;
-                }
-            };
-
-            let Some(group_index) = *selected_group.borrow() else {
-                return;
-            };
-
-            let (group_id, member_ids) = {
-                let records = groups.lock().unwrap();
-
-                let Some(group) = records.get(group_index) else {
-                    return;
-                };
-
-                (group.id.clone(), group.member_ids.clone())
-            };
-
-            if member_ids.is_empty() {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_status("Members are still loading. Try again in a moment.".into());
-                }
-                return;
-            }
-
-            let token = access_token.lock().unwrap().clone();
-            let payer = user_id.lock().unwrap().clone();
-
-            let (Some(token), Some(payer)) = (token, payer) else {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_status("You are not logged in.".into());
-                }
-                return;
-            };
-
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_status("Saving expense...".into());
-            }
-
-            let supabase = supabase.clone();
-            let ui_weak = ui_weak.clone();
-
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Runtime::new().unwrap();
-                let result = runtime.block_on(supabase.add_expense(
-                    &token,
-                    &group_id,
-                    &description,
-                    amount_cents,
-                    &payer,
-                    &member_ids,
-                ));
-
-                let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
-                    Ok(_) => {
-                        ui.set_expense_description("".into());
-                        ui.set_expense_amount("".into());
-                        ui.invoke_load_expenses();
-                        ui.set_status(
-                            format!(
-                                "Expense saved: {} ({}), split equally.",
-                                description,
-                                money::format_cents(amount_cents)
-                            )
-                            .into(),
-                        );
-                    }
-                    Err(error) => {
-                        ui.set_status(format!("Could not save expense: {}", error).into());
-                    }
-                });
-            });
-        }
-    });
-
-    // LOAD THE EXPENSES OF THE OPEN GROUP
-    ui.on_load_expenses({
-        let supabase = supabase.clone();
-        let groups = groups.clone();
-        let access_token = access_token.clone();
-        let selected_group = selected_group.clone();
-        let ui_weak = ui.as_weak();
-
-        move || {
-            let Some(group_index) = *selected_group.borrow() else {
-                return;
-            };
-
-            // A snapshot of the group: its id plus member names and ids, to show who paid.
-            let group = match groups.lock().unwrap().get(group_index) {
-                Some(group) => group.clone(),
-                None => return,
-            };
-
-            let Some(token) = access_token.lock().unwrap().clone() else {
-                return;
-            };
-
-            let supabase = supabase.clone();
-            let ui_weak = ui_weak.clone();
-
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Runtime::new().unwrap();
-                let result = runtime.block_on(supabase.get_expenses(&token, &group.id));
-
-                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-                    // Ignore a late answer if another group is open now.
-                    if ui.get_selected_group_name().as_str() != group.name {
-                        return;
-                    }
-
-                    match result {
-                        Ok(expenses) => {
-                            let items: Vec<ExpenseSummary> = expenses
-                                .iter()
-                                .map(|expense| {
-                                    // Member labels look like "name (role)"; keep only the name.
-                                    let payer = group
-                                        .member_ids
-                                        .iter()
-                                        .position(|id| *id == expense.paid_by)
-                                        .and_then(|position| group.members.get(position))
-                                        .map(|label| match label.rsplit_once(" (") {
-                                            Some((name, _)) => name.to_string(),
-                                            None => label.clone(),
-                                        })
-                                        .unwrap_or_else(|| "someone else".to_string());
-
-                                    let date: String =
-                                        expense.created_at.chars().take(10).collect();
-
-                                    ExpenseSummary {
-                                        description: expense.description.clone().into(),
-                                        amount_text: format!(
-                                            "₱{}",
-                                            money::format_cents(expense.amount_cents)
-                                        )
-                                        .into(),
-                                        paid_text: format!("Paid by {} · {}", payer, date).into(),
-                                    }
-                                })
-                                .collect();
-
-                            ui.set_expenses(ModelRc::new(VecModel::from(items)));
-                        }
-                        Err(error) => {
-                            ui.set_status(format!("Could not load expenses: {}", error).into());
-                        }
-                    }
-                });
-            });
-        }
-    });
-
-    // LOAD THE BALANCES OF THE OPEN GROUP
-    ui.on_load_balances({
-        let supabase = supabase.clone();
-        let groups = groups.clone();
-        let access_token = access_token.clone();
-        let selected_group = selected_group.clone();
-        let ui_weak = ui.as_weak();
-
-        move || {
-            let Some(group_index) = *selected_group.borrow() else {
-                return;
-            };
-
-            let group = match groups.lock().unwrap().get(group_index) {
-                Some(group) => group.clone(),
-                None => return,
-            };
-
-            let Some(token) = access_token.lock().unwrap().clone() else {
-                return;
-            };
-
-            let supabase = supabase.clone();
-            let ui_weak = ui_weak.clone();
-
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Runtime::new().unwrap();
-
-                let result = runtime.block_on(async {
-                    let expenses = supabase.get_expenses(&token, &group.id).await?;
-                    let splits = supabase.get_group_splits(&token, &group.id).await?;
-                    Ok::<_, String>((expenses, splits))
-                });
-
-                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-                    // Ignore a late answer if another group is open now.
-                    if ui.get_selected_group_name().as_str() != group.name {
-                        return;
-                    }
-
-                    match result {
-                        Ok((expenses, splits)) => {
-                            let paid: Vec<(String, i64)> = expenses
-                                .iter()
-                                .map(|expense| (expense.paid_by.clone(), expense.amount_cents))
-                                .collect();
-
-                            let owed: Vec<(String, i64)> = splits
-                                .iter()
-                                .map(|split| (split.user_id.clone(), split.amount_cents))
-                                .collect();
-
-                            let mut balances = money::compute_balances(&paid, &owed);
-
-                            // Members who have no expenses yet are settled up.
-                            for member_id in &group.member_ids {
-                                balances.entry(member_id.clone()).or_insert(0);
-                            }
-
-                            // Biggest amount owed first, then by name.
-                            let mut rows: Vec<(String, i64)> = balances.into_iter().collect();
-                            rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-
-                            let items: Vec<BalanceSummary> = rows
-                                .into_iter()
-                                .map(|(id, cents)| {
-                                    // Member labels look like "name (role)"; keep only the name.
-                                    let name = group
-                                        .member_ids
-                                        .iter()
-                                        .position(|member_id| *member_id == id)
-                                        .and_then(|position| group.members.get(position))
-                                        .map(|label| match label.rsplit_once(" (") {
-                                            Some((name, _)) => name.to_string(),
-                                            None => label.clone(),
-                                        })
-                                        .unwrap_or_else(|| "Former member".to_string());
-
-                                    let (text, kind) = if cents > 0 {
-                                        (
-                                            format!(
-                                                "{} is owed ₱{}",
-                                                name,
-                                                money::format_cents(cents)
-                                            ),
-                                            1,
-                                        )
-                                    } else if cents < 0 {
-                                        (
-                                            format!(
-                                                "{} owes ₱{}",
-                                                name,
-                                                money::format_cents(-cents)
-                                            ),
-                                            -1,
-                                        )
-                                    } else {
-                                        (format!("{} is settled up", name), 0)
-                                    };
-
-                                    BalanceSummary {
-                                        text: text.into(),
-                                        kind,
-                                    }
-                                })
-                                .collect();
-
-                            ui.set_balances(ModelRc::new(VecModel::from(items)));
-                        }
-                        Err(error) => {
-                            ui.set_status(format!("Could not load balances: {}", error).into());
-                        }
-                    }
-                });
-            });
-        }
-    });
+    // EXTRA FEATURES (payments, delete expense, revoke invites, leave group, log out,
+    // and the expense and balance lists) live in src/extras.rs
+    extras::install(
+        &ui,
+        extras::Shared {
+            supabase: supabase.clone(),
+            groups: groups.clone(),
+            access_token: access_token.clone(),
+            refresh_token: refresh_token.clone(),
+            user_id: user_id.clone(),
+            selected_group: selected_group.clone(),
+            group_model: group_model.clone(),
+            member_model: member_model.clone(),
+        },
+    );
 
     // REMOVE MEMBER
     ui.on_remove_member({

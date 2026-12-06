@@ -2868,6 +2868,7 @@ dependencies = [
 name = "moneykkb"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dotenvy",
  "reqwest",
  "serde",

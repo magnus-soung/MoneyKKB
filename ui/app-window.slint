@@ -74,6 +74,7 @@ component PillButton inherits Rectangle {
 }
 
 export struct ExpenseSummary {
+    id: string,
     description: string,
     amount_text: string,
     paid_text: string,
@@ -92,7 +93,7 @@ export struct GroupSummary {
 export component MainWindow inherits Window {
     title: "MoneyKKB";
     width: 460px;
-    height: 820px;
+    height: 900px;
     background: #F4F6FA;
 
     in-out property <[GroupSummary]> groups: [];
@@ -113,6 +114,11 @@ export component MainWindow inherits Window {
     in-out property <int> details_tab: 0;
     in-out property <[ExpenseSummary]> expenses: [];
     in-out property <[BalanceSummary]> balances: [];
+    in-out property <int> payer_index: -1;
+    in-out property <int> recipient_index: 0;
+    in-out property <string> settle_amount: "";
+    in-out property <string> pending_delete_id: "";
+    in-out property <bool> leave_pending: false;
     in-out property <string> expense_description: "";
     in-out property <string> expense_amount: "";
     in-out property <bool> show_join_form: false;
@@ -124,7 +130,11 @@ export component MainWindow inherits Window {
     callback create_invite();
     callback load_expenses();
     callback load_balances();
-    callback add_expense(string, string);
+    callback record_payment(string, int);
+    callback delete_expense(string);
+    callback revoke_invites();
+    callback leave_group();
+    callback add_expense(string, string, int);
     callback join_group(string);
 
     callback login(string, string);
@@ -279,6 +289,19 @@ export component MainWindow inherits Window {
                 }
             }
 
+            HorizontalLayout {
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                PillButton {
+                    text: "Log out";
+                    width: 84px;
+
+                    clicked => {
+                        root.logout();
+                    }
+                }
+
             Rectangle {
                 width: 44px;
                 height: 44px;
@@ -295,6 +318,7 @@ export component MainWindow inherits Window {
                     font-weight: 700;
                     color: #315B91;
                 }
+            }
             }
         }
 
@@ -576,8 +600,8 @@ export component MainWindow inherits Window {
                 }
             }
 
-            if root.details_tab == 1: Rectangle {
-                height: 240px;
+            if root.details_tab == 1 : Rectangle {
+                height: 270px;
                 background: #FFFFFF;
                 border-radius: 16px;
                 border-width: 1px;
@@ -604,37 +628,45 @@ export component MainWindow inherits Window {
                         text <=> root.expense_amount;
                     }
 
+                    PillButton {
+                        text: root.payer_index < 0 ? "Paid by: You (tap to change)" : "Paid by: " + root.current_members[root.payer_index] + " (tap to change)";
+
+                        clicked => {
+                            root.payer_index = root.payer_index + 1 >= root.current_members.length ? -1 : root.payer_index + 1;
+                        }
+                    }
+
                     Button {
                         text: "Add expense";
                         primary: true;
 
                         clicked => {
-                            root.add_expense(root.expense_description, root.expense_amount);
+                            root.add_expense(root.expense_description, root.expense_amount, root.payer_index);
                         }
                     }
                 }
             }
 
-            if root.details_tab == 1 : Text {
+            if root.details_tab == 1: Text {
                 text: "Recent expenses";
                 font-size: 17px;
                 font-weight: 700;
                 color: #172B46;
             }
 
-            if root.details_tab == 1 && root.expenses.length == 0 : Text {
+            if root.details_tab == 1 && root.expenses.length == 0: Text {
                 text: "No expenses yet.";
                 font-size: 13px;
                 color: #718096;
             }
 
             if root.details_tab == 1 : ScrollView {
-                height: 170px;
+                height: 120px;
 
                 VerticalLayout {
                     spacing: 8px;
 
-                    for expense in root.expenses : Rectangle {
+                    for expense in root.expenses: Rectangle {
                         height: 56px;
                         background: #FFFFFF;
                         border-radius: 12px;
@@ -673,31 +705,46 @@ export component MainWindow inherits Window {
                                 color: #172B46;
                                 horizontal-alignment: right;
                             }
+                            PillButton {
+                                text: root.pending_delete_id == expense.id ? "Sure?" : "Delete";
+                                primary: root.pending_delete_id == expense.id;
+                                width: 72px;
+                                height: 32px;
+
+                                clicked => {
+                                    if (root.pending_delete_id == expense.id) {
+                                        root.delete_expense(expense.id);
+                                        root.pending_delete_id = "";
+                                    } else {
+                                        root.pending_delete_id = expense.id;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            if root.details_tab == 2 : Text {
+            if root.details_tab == 2: Text {
                 text: "Who owes what";
                 font-size: 17px;
                 font-weight: 700;
                 color: #172B46;
             }
 
-            if root.details_tab == 2 && root.balances.length == 0 : Text {
+            if root.details_tab == 2 && root.balances.length == 0: Text {
                 text: "No balances yet.";
                 font-size: 13px;
                 color: #718096;
             }
 
             if root.details_tab == 2 : ScrollView {
-                height: 300px;
+                height: 130px;
 
                 VerticalLayout {
                     spacing: 8px;
 
-                    for balance in root.balances : Rectangle {
+                    for balance in root.balances: Rectangle {
                         height: 52px;
                         background: #FFFFFF;
                         border-radius: 12px;
@@ -716,6 +763,48 @@ export component MainWindow inherits Window {
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
+                        }
+                    }
+                }
+            }
+
+            if root.details_tab == 2 : Rectangle {
+                height: 215px;
+                background: #FFFFFF;
+                border-radius: 16px;
+                border-width: 1px;
+                border-color: #E1E8F0;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Record a payment";
+                        font-size: 17px;
+                        font-weight: 700;
+                        color: #172B46;
+                    }
+
+                    PillButton {
+                        text: "I paid: " + root.current_members[root.recipient_index] + " (tap to change)";
+
+                        clicked => {
+                            root.recipient_index = root.recipient_index + 1 >= root.current_members.length ? 0 : root.recipient_index + 1;
+                        }
+                    }
+
+                    InputField {
+                        placeholder: "Amount in pesos (e.g. 50)";
+                        text <=> root.settle_amount;
+                    }
+
+                    Button {
+                        text: "Record payment";
+                        primary: true;
+
+                        clicked => {
+                            root.record_payment(root.settle_amount, root.recipient_index);
                         }
                     }
                 }
@@ -775,7 +864,35 @@ export component MainWindow inherits Window {
                 }
             }
 
-            if root.details_tab == 0: HorizontalLayout {
+            if root.details_tab == 0 : HorizontalLayout {
+                spacing: 8px;
+
+                PillButton {
+                    text: "Revoke invite codes";
+                    horizontal-stretch: 1;
+
+                    clicked => {
+                        root.revoke_invites();
+                    }
+                }
+
+                PillButton {
+                    text: root.leave_pending ? "Tap again to leave" : "Leave group";
+                    primary: root.leave_pending;
+                    horizontal-stretch: 1;
+
+                    clicked => {
+                        if (root.leave_pending) {
+                            root.leave_pending = false;
+                            root.leave_group();
+                        } else {
+                            root.leave_pending = true;
+                        }
+                    }
+                }
+            }
+
+            if root.details_tab == 0 : HorizontalLayout {
                 alignment: space-between;
 
                 Text {
