@@ -73,7 +73,6 @@ export component MainWindow inherits Window {
 
     callback create_group(string);
     callback open_group(int);
-    callback add_member(string);
     callback remove_member(int);
     callback close_group();
     callback create_invite();
@@ -397,7 +396,7 @@ export component MainWindow inherits Window {
 
             // Dynamic group list
             if root.groups.length > 0: ScrollView {
-                height: 150px;
+                height: 200px;
 
                 VerticalLayout {
                     spacing: 10px;
@@ -615,55 +614,6 @@ export component MainWindow inherits Window {
                                     root.remove_member(index);
                                 }
                             }
-                        }
-                    }
-                }
-            }
-
-            // Add member form
-            Rectangle {
-                height: 145px;
-                background: #FFFFFF;
-                border-radius: 14px;
-                border-width: 1px;
-                border-color: #E1E8F0;
-
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 9px;
-
-                    Text {
-                        text: "Add a member";
-                        font-size: 16px;
-                        font-weight: 700;
-                        color: #172B46;
-                    }
-
-                    Rectangle {
-                        height: 52px;
-                        background: #F4F6FA;
-                        border-radius: 10px;
-                        border-width: 1px;
-                        border-color: #CBD5E1;
-
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            cross-axis-alignment: center;
-
-                            new_member_input := InputField {
-                                placeholder: "Enter member name";
-                            }
-                        }
-                    }
-
-                    Button {
-                        text: "Add member";
-                        primary: true;
-
-                        clicked => {
-                            root.add_member(new_member_input.text);
-                            new_member_input.text = "";
                         }
                     }
                 }
