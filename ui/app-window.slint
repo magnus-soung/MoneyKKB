@@ -73,8 +73,55 @@ component PillButton inherits Rectangle {
     }
 }
 
+component AmountField inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    callback edited(string);
+
+    height: 36px;
+    background: #FFFFFF;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: #CBD5E1;
+    clip: true;
+
+    if root.text == "" : Text {
+        x: 8px;
+        y: 0px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.placeholder;
+        color: #94A3B8;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+
+    TextInput {
+        x: 8px;
+        y: 0px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text <=> root.text;
+        color: #172B46;
+        font-size: 14px;
+        vertical-alignment: center;
+        single-line: true;
+
+        edited => {
+            root.edited(root.text);
+        }
+    }
+}
+
+export struct SplitRow {
+    name: string,
+    selected: bool,
+    amount: string,
+}
+
 export struct ExpenseSummary {
     id: string,
+    kind: int,
     description: string,
     amount_text: string,
     paid_text: string,
@@ -119,6 +166,10 @@ export component MainWindow inherits Window {
     in-out property <string> settle_amount: "";
     in-out property <string> pending_delete_id: "";
     in-out property <bool> leave_pending: false;
+    in-out property <[SplitRow]> split_rows: [];
+    in-out property <int> split_mode: 0;
+    in-out property <bool> show_expense_form: false;
+    in-out property <string> editing_expense_id: "";
     in-out property <string> expense_description: "";
     in-out property <string> expense_amount: "";
     in-out property <bool> show_join_form: false;
@@ -134,6 +185,12 @@ export component MainWindow inherits Window {
     callback delete_expense(string);
     callback revoke_invites();
     callback leave_group();
+    callback new_expense();
+    callback edit_expense(string);
+    callback cancel_expense_form();
+    callback toggle_split(int);
+    callback set_split_amount(int, string);
+    callback delete_payment(string);
     callback add_expense(string, string, int);
     callback join_group(string);
 
@@ -600,82 +657,51 @@ export component MainWindow inherits Window {
                 }
             }
 
-            if root.details_tab == 1 : Rectangle {
-                height: 270px;
-                background: #FFFFFF;
-                border-radius: 16px;
-                border-width: 1px;
-                border-color: #E1E8F0;
+            if root.details_tab == 1 && !root.show_expense_form : HorizontalLayout {
+                spacing: 10px;
+                alignment: space-between;
 
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 10px;
+                Text {
+                    text: "Activity";
+                    font-size: 17px;
+                    font-weight: 700;
+                    color: #172B46;
+                    vertical-alignment: center;
+                }
 
-                    Text {
-                        text: "Add an expense";
-                        font-size: 17px;
-                        font-weight: 700;
-                        color: #172B46;
-                    }
+                PillButton {
+                    text: "Add expense";
+                    primary: true;
+                    width: 130px;
 
-                    InputField {
-                        placeholder: "What was it for? (e.g. Dinner)";
-                        text <=> root.expense_description;
-                    }
-
-                    InputField {
-                        placeholder: "Amount in pesos (e.g. 250.50)";
-                        text <=> root.expense_amount;
-                    }
-
-                    PillButton {
-                        text: root.payer_index < 0 ? "Paid by: You (tap to change)" : "Paid by: " + root.current_members[root.payer_index] + " (tap to change)";
-
-                        clicked => {
-                            root.payer_index = root.payer_index + 1 >= root.current_members.length ? -1 : root.payer_index + 1;
-                        }
-                    }
-
-                    Button {
-                        text: "Add expense";
-                        primary: true;
-
-                        clicked => {
-                            root.add_expense(root.expense_description, root.expense_amount, root.payer_index);
-                        }
+                    clicked => {
+                        root.new_expense();
                     }
                 }
             }
 
-            if root.details_tab == 1: Text {
-                text: "Recent expenses";
-                font-size: 17px;
-                font-weight: 700;
-                color: #172B46;
-            }
-
-            if root.details_tab == 1 && root.expenses.length == 0: Text {
-                text: "No expenses yet.";
+            if root.details_tab == 1 && !root.show_expense_form && root.expenses.length == 0 : Text {
+                text: "No expenses or payments yet.";
                 font-size: 13px;
                 color: #718096;
             }
 
-            if root.details_tab == 1 : ScrollView {
-                height: 120px;
+            if root.details_tab == 1 && !root.show_expense_form : ScrollView {
+                height: 400px;
 
                 VerticalLayout {
                     spacing: 8px;
 
-                    for expense in root.expenses: Rectangle {
-                        height: 56px;
-                        background: #FFFFFF;
+                    for expense in root.expenses : Rectangle {
+                        height: 60px;
+                        background: expense.kind == 1 ? #EEF6F1 : #FFFFFF;
                         border-radius: 12px;
                         border-width: 1px;
                         border-color: #E1E8F0;
 
                         HorizontalLayout {
                             padding: 10px;
-                            spacing: 10px;
+                            spacing: 8px;
                             cross-axis-alignment: center;
 
                             VerticalLayout {
@@ -705,20 +731,146 @@ export component MainWindow inherits Window {
                                 color: #172B46;
                                 horizontal-alignment: right;
                             }
+
+                            if expense.kind == 0 : PillButton {
+                                text: "Edit";
+                                width: 52px;
+                                height: 32px;
+
+                                clicked => {
+                                    root.edit_expense(expense.id);
+                                }
+                            }
+
                             PillButton {
                                 text: root.pending_delete_id == expense.id ? "Sure?" : "Delete";
                                 primary: root.pending_delete_id == expense.id;
-                                width: 72px;
+                                width: 66px;
                                 height: 32px;
 
                                 clicked => {
                                     if (root.pending_delete_id == expense.id) {
-                                        root.delete_expense(expense.id);
+                                        if (expense.kind == 0) {
+                                            root.delete_expense(expense.id);
+                                        } else {
+                                            root.delete_payment(expense.id);
+                                        }
                                         root.pending_delete_id = "";
                                     } else {
                                         root.pending_delete_id = expense.id;
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.details_tab == 1 && root.show_expense_form : ScrollView {
+                height: 450px;
+
+                VerticalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: root.editing_expense_id == "" ? "Add an expense" : "Edit expense";
+                        font-size: 17px;
+                        font-weight: 700;
+                        color: #172B46;
+                    }
+
+                    InputField {
+                        placeholder: "What was it for? (e.g. Dinner)";
+                        text <=> root.expense_description;
+                    }
+
+                    InputField {
+                        placeholder: "Amount in pesos (e.g. 250.50)";
+                        text <=> root.expense_amount;
+                    }
+
+                    PillButton {
+                        text: root.payer_index < 0 ? "Paid by: You (tap to change)" : "Paid by: " + root.current_members[root.payer_index] + " (tap to change)";
+
+                        clicked => {
+                            root.payer_index = root.payer_index + 1 >= root.current_members.length ? -1 : root.payer_index + 1;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        PillButton {
+                            text: "Split equally";
+                            primary: root.split_mode == 0;
+                            horizontal-stretch: 1;
+
+                            clicked => {
+                                root.split_mode = 0;
+                            }
+                        }
+
+                        PillButton {
+                            text: "Exact amounts";
+                            primary: root.split_mode == 1;
+                            horizontal-stretch: 1;
+
+                            clicked => {
+                                root.split_mode = 1;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.split_mode == 0 ? "Shared equally by the people ticked below:" : "Enter each person's share. They must add up to the total:";
+                        font-size: 12px;
+                        color: #718096;
+                        wrap: word-wrap;
+                    }
+
+                    for row[index] in root.split_rows : HorizontalLayout {
+                        spacing: 8px;
+
+                        PillButton {
+                            text: row.selected ? "✓  " + row.name : row.name;
+                            primary: row.selected;
+                            horizontal-stretch: 1;
+
+                            clicked => {
+                                root.toggle_split(index);
+                            }
+                        }
+
+                        if root.split_mode == 1 && row.selected : AmountField {
+                            width: 110px;
+                            placeholder: "0.00";
+                            text: row.amount;
+
+                            edited(value) => {
+                                root.set_split_amount(index, value);
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Button {
+                            text: root.editing_expense_id == "" ? "Add expense" : "Save changes";
+                            primary: true;
+
+                            clicked => {
+                                root.add_expense(root.expense_description, root.expense_amount, root.payer_index);
+                            }
+                        }
+
+                        PillButton {
+                            text: "Cancel";
+                            width: 90px;
+
+                            clicked => {
+                                root.cancel_expense_form();
                             }
                         }
                     }

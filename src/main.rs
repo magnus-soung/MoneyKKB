@@ -216,6 +216,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_settle_amount("".into());
                 ui.set_pending_delete_id("".into());
                 ui.set_leave_pending(false);
+                ui.set_show_expense_form(false);
                 ui.set_expenses(ModelRc::default());
                 ui.set_balances(ModelRc::default());
                 ui.set_status("Loading members...".into());

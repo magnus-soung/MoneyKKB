@@ -1,11 +1,12 @@
 // Extra features built on top of the core app:
-// payments (settle up), deleting expenses, revoking invite codes, leaving a group and logging out.
-// This module also owns the expense form, the expense list and the balances list,
-// because they now know about the chosen payer, payments and local dates.
+// the expense form (choose payer, split between chosen people or by exact amounts, edit),
+// the activity list (expenses and payments), balances, payments (settle up),
+// deleting expenses and payments, revoking invite codes, leaving a group and logging out.
 
-use crate::supabase::{GroupRecord, Supabase};
+use crate::supabase::{ExpenseRecord, GroupRecord, SplitRecord, Supabase};
 use crate::{
-    BalanceSummary, ExpenseSummary, Group, GroupSummary, MainWindow, build_group_summaries, money,
+    build_group_summaries, money, BalanceSummary, ExpenseSummary, Group, GroupSummary, MainWindow,
+    SplitRow,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -55,6 +56,34 @@ fn local_date(timestamp: &str) -> String {
     }
 }
 
+// One row per group member for the "split between" part of the expense form.
+// With `existing` (when editing) the people who share the expense are ticked and
+// their amounts are filled in; without it everybody is ticked.
+fn split_rows_for(group: &Group, existing: Option<&[SplitRecord]>) -> Vec<SplitRow> {
+    group
+        .member_ids
+        .iter()
+        .map(|member_id| {
+            let share = existing.and_then(|splits| splits.iter().find(|s| s.user_id == *member_id));
+
+            let selected = match existing {
+                Some(_) => share.is_some(),
+                None => true,
+            };
+
+            let amount = share
+                .map(|s| money::format_cents(s.amount_cents))
+                .unwrap_or_default();
+
+            SplitRow {
+                name: name_of(group, member_id).into(),
+                selected,
+                amount: amount.into(),
+            }
+        })
+        .collect()
+}
+
 // Replaces the group list in the app with freshly loaded groups.
 fn show_loaded_groups(
     ui: &MainWindow,
@@ -97,7 +126,174 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
         member_model,
     } = shared;
 
-    // ADD AN EXPENSE (split equally between all members; the payer can be chosen)
+    // The expenses and splits of the open group, kept so "Edit" can fill the form.
+    let last_expenses: Arc<Mutex<Vec<ExpenseRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let last_splits: Arc<Mutex<Vec<SplitRecord>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // OPEN THE EXPENSE FORM FOR A NEW EXPENSE
+    ui.on_new_expense({
+        let groups = groups.clone();
+        let selected_group = selected_group.clone();
+        let ui_weak = ui.as_weak();
+
+        move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+
+            let Some(group_index) = *selected_group.borrow() else {
+                return;
+            };
+
+            let group = match groups.lock().unwrap().get(group_index) {
+                Some(group) => group.clone(),
+                None => return,
+            };
+
+            if group.member_ids.is_empty() {
+                ui.set_status("Members are still loading. Try again in a moment.".into());
+                return;
+            }
+
+            ui.set_split_rows(ModelRc::new(VecModel::from(split_rows_for(&group, None))));
+            ui.set_expense_description("".into());
+            ui.set_expense_amount("".into());
+            ui.set_payer_index(-1);
+            ui.set_split_mode(0);
+            ui.set_editing_expense_id("".into());
+            ui.set_show_expense_form(true);
+        }
+    });
+
+    // OPEN THE EXPENSE FORM FILLED IN WITH AN EXISTING EXPENSE
+    ui.on_edit_expense({
+        let groups = groups.clone();
+        let selected_group = selected_group.clone();
+        let last_expenses = last_expenses.clone();
+        let last_splits = last_splits.clone();
+        let ui_weak = ui.as_weak();
+
+        move |expense_id| {
+            let expense_id = expense_id.to_string();
+
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+
+            let Some(group_index) = *selected_group.borrow() else {
+                return;
+            };
+
+            let group = match groups.lock().unwrap().get(group_index) {
+                Some(group) => group.clone(),
+                None => return,
+            };
+
+            let expense = last_expenses
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|expense| expense.id == expense_id)
+                .cloned();
+
+            let Some(expense) = expense else {
+                ui.set_status("Could not find that expense. Reload the list and try again.".into());
+                return;
+            };
+
+            let splits: Vec<SplitRecord> = last_splits
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|split| split.expense_id == expense_id)
+                .cloned()
+                .collect();
+
+            // Shares that differ by at most one centavo came from an equal split.
+            let equal = match (
+                splits.iter().map(|s| s.amount_cents).min(),
+                splits.iter().map(|s| s.amount_cents).max(),
+            ) {
+                (Some(min), Some(max)) => max - min <= 1,
+                _ => true,
+            };
+
+            let payer_position = group
+                .member_ids
+                .iter()
+                .position(|id| *id == expense.paid_by)
+                .map(|position| position as i32);
+
+            if payer_position.is_none() {
+                ui.set_status(
+                    "The original payer is no longer in the group. Choose who paid.".into(),
+                );
+            }
+
+            ui.set_split_rows(ModelRc::new(VecModel::from(split_rows_for(
+                &group,
+                Some(&splits),
+            ))));
+            ui.set_expense_description(expense.description.clone().into());
+            ui.set_expense_amount(money::format_cents(expense.amount_cents).into());
+            ui.set_payer_index(payer_position.unwrap_or(-1));
+            ui.set_split_mode(if equal { 0 } else { 1 });
+            ui.set_editing_expense_id(expense_id.into());
+            ui.set_show_expense_form(true);
+        }
+    });
+
+    // CLOSE THE EXPENSE FORM WITHOUT SAVING
+    ui.on_cancel_expense_form({
+        let ui_weak = ui.as_weak();
+
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_show_expense_form(false);
+                ui.set_editing_expense_id("".into());
+            }
+        }
+    });
+
+    // TICK OR UNTICK A PERSON IN THE SPLIT
+    ui.on_toggle_split({
+        let ui_weak = ui.as_weak();
+
+        move |index| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+
+            let rows = ui.get_split_rows();
+            let index = index as usize;
+
+            if let Some(mut row) = rows.row_data(index) {
+                row.selected = !row.selected;
+                rows.set_row_data(index, row);
+            }
+        }
+    });
+
+    // REMEMBER WHAT WAS TYPED IN A PERSON'S EXACT AMOUNT
+    ui.on_set_split_amount({
+        let ui_weak = ui.as_weak();
+
+        move |index, text| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+
+            let rows = ui.get_split_rows();
+            let index = index as usize;
+
+            if let Some(mut row) = rows.row_data(index) {
+                row.amount = text;
+                rows.set_row_data(index, row);
+            }
+        }
+    });
+
+    // SAVE AN EXPENSE (new or edited)
     ui.on_add_expense({
         let supabase = supabase.clone();
         let groups = groups.clone();
@@ -107,21 +303,21 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
         let ui_weak = ui.as_weak();
 
         move |input_description, input_amount, payer_choice| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+
             let description = input_description.to_string().trim().to_string();
 
             if description.is_empty() || description.chars().count() > 100 {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_status("The description must be 1 to 100 characters.".into());
-                }
+                ui.set_status("The description must be 1 to 100 characters.".into());
                 return;
             }
 
             let amount_cents = match money::parse_pesos_to_cents(&input_amount.to_string()) {
                 Ok(cents) => cents,
                 Err(message) => {
-                    if let Some(ui) = ui_weak.upgrade() {
-                        ui.set_status(message.into());
-                    }
+                    ui.set_status(message.into());
                     return;
                 }
             };
@@ -141,11 +337,80 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
             };
 
             if member_ids.is_empty() {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_status("Members are still loading. Try again in a moment.".into());
-                }
+                ui.set_status("Members are still loading. Try again in a moment.".into());
                 return;
             }
+
+            // Who shares the expense, and (in exact mode) how much each person pays.
+            let rows = ui.get_split_rows();
+            let exact = ui.get_split_mode() == 1;
+
+            let mut split_users: Vec<String> = Vec::new();
+            let mut split_amounts: Vec<i64> = Vec::new();
+
+            for index in 0..rows.row_count() {
+                let Some(row) = rows.row_data(index) else {
+                    continue;
+                };
+
+                if !row.selected {
+                    continue;
+                }
+
+                let Some(member_id) = member_ids.get(index) else {
+                    continue;
+                };
+
+                split_users.push(member_id.clone());
+
+                if exact {
+                    match money::parse_pesos_to_cents(row.amount.as_str()) {
+                        Ok(cents) => split_amounts.push(cents),
+                        Err(_) => {
+                            ui.set_status(
+                                format!(
+                                    "Enter an amount for {} (or untick them).",
+                                    row.name.as_str()
+                                )
+                                .into(),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if split_users.is_empty() {
+                ui.set_status("Choose at least one person to split with.".into());
+                return;
+            }
+
+            let amounts: Option<Vec<i64>> = if exact {
+                let total: i64 = split_amounts.iter().sum();
+
+                if total != amount_cents {
+                    ui.set_status(
+                        format!(
+                            "The shares add up to ₱{} but the total is ₱{}.",
+                            money::format_cents(total),
+                            money::format_cents(amount_cents)
+                        )
+                        .into(),
+                    );
+                    return;
+                }
+
+                Some(split_amounts)
+            } else {
+                None
+            };
+
+            let editing = ui.get_editing_expense_id().to_string();
+            let editing_id: Option<String> = if editing.is_empty() {
+                None
+            } else {
+                Some(editing)
+            };
 
             let token = access_token.lock().unwrap().clone();
             let me = user_id.lock().unwrap().clone();
@@ -158,38 +423,38 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
             };
 
             let (Some(token), Some(payer)) = (token, payer) else {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_status("You are not logged in, or the payer is unknown.".into());
-                }
+                ui.set_status("You are not logged in, or the payer is unknown.".into());
                 return;
             };
 
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_status("Saving expense...".into());
-            }
+            ui.set_status("Saving expense...".into());
 
             let supabase = supabase.clone();
             let ui_weak = ui_weak.clone();
 
             std::thread::spawn(move || {
                 let runtime = tokio::runtime::Runtime::new().unwrap();
-                let result = runtime.block_on(supabase.add_expense(
+                let result = runtime.block_on(supabase.save_expense(
                     &token,
+                    editing_id.as_deref(),
                     &group_id,
                     &description,
                     amount_cents,
                     &payer,
-                    &member_ids,
+                    &split_users,
+                    amounts.as_deref(),
                 ));
 
                 let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
                     Ok(_) => {
                         ui.set_expense_description("".into());
                         ui.set_expense_amount("".into());
+                        ui.set_editing_expense_id("".into());
+                        ui.set_show_expense_form(false);
                         ui.invoke_load_expenses();
                         ui.set_status(
                             format!(
-                                "Expense saved: {} ({}), split equally.",
+                                "Expense saved: {} ({}).",
                                 description,
                                 money::format_cents(amount_cents)
                             )
@@ -204,12 +469,14 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
         }
     });
 
-    // LOAD THE EXPENSES OF THE OPEN GROUP
+    // LOAD THE ACTIVITY (EXPENSES AND PAYMENTS) OF THE OPEN GROUP
     ui.on_load_expenses({
         let supabase = supabase.clone();
         let groups = groups.clone();
         let access_token = access_token.clone();
         let selected_group = selected_group.clone();
+        let last_expenses = last_expenses.clone();
+        let last_splits = last_splits.clone();
         let ui_weak = ui.as_weak();
 
         move || {
@@ -227,11 +494,19 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
             };
 
             let supabase = supabase.clone();
+            let last_expenses = last_expenses.clone();
+            let last_splits = last_splits.clone();
             let ui_weak = ui_weak.clone();
 
             std::thread::spawn(move || {
                 let runtime = tokio::runtime::Runtime::new().unwrap();
-                let result = runtime.block_on(supabase.get_expenses(&token, &group.id));
+
+                let result = runtime.block_on(async {
+                    let expenses = supabase.get_expenses(&token, &group.id).await?;
+                    let splits = supabase.get_group_splits(&token, &group.id).await?;
+                    let settlements = supabase.get_settlements(&token, &group.id).await?;
+                    Ok::<_, String>((expenses, splits, settlements))
+                });
 
                 let _ = ui_weak.upgrade_in_event_loop(move |ui| {
                     // Ignore a late answer if another group is open now.
@@ -240,31 +515,70 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
                     }
 
                     match result {
-                        Ok(expenses) => {
-                            let items: Vec<ExpenseSummary> = expenses
-                                .iter()
-                                .map(|expense| ExpenseSummary {
-                                    id: expense.id.clone().into(),
-                                    description: expense.description.clone().into(),
-                                    amount_text: format!(
-                                        "₱{}",
-                                        money::format_cents(expense.amount_cents)
-                                    )
-                                    .into(),
-                                    paid_text: format!(
-                                        "Paid by {} · {}",
-                                        name_of(&group, &expense.paid_by),
-                                        local_date(&expense.created_at)
-                                    )
-                                    .into(),
-                                })
-                                .collect();
+                        Ok((expenses, splits, settlements)) => {
+                            // Newest first; payments and expenses are mixed by date.
+                            let mut rows: Vec<(String, ExpenseSummary)> = Vec::new();
+
+                            for expense in &expenses {
+                                rows.push((
+                                    expense.created_at.clone(),
+                                    ExpenseSummary {
+                                        id: expense.id.clone().into(),
+                                        kind: 0,
+                                        description: expense.description.clone().into(),
+                                        amount_text: format!(
+                                            "₱{}",
+                                            money::format_cents(expense.amount_cents)
+                                        )
+                                        .into(),
+                                        paid_text: format!(
+                                            "Paid by {} · {}",
+                                            name_of(&group, &expense.paid_by),
+                                            local_date(&expense.created_at)
+                                        )
+                                        .into(),
+                                    },
+                                ));
+                            }
+
+                            for payment in &settlements {
+                                rows.push((
+                                    payment.created_at.clone(),
+                                    ExpenseSummary {
+                                        id: payment.id.clone().into(),
+                                        kind: 1,
+                                        description: format!(
+                                            "{} paid {}",
+                                            name_of(&group, &payment.from_user),
+                                            name_of(&group, &payment.to_user)
+                                        )
+                                        .into(),
+                                        amount_text: format!(
+                                            "₱{}",
+                                            money::format_cents(payment.amount_cents)
+                                        )
+                                        .into(),
+                                        paid_text: format!(
+                                            "Payment · {}",
+                                            local_date(&payment.created_at)
+                                        )
+                                        .into(),
+                                    },
+                                ));
+                            }
+
+                            rows.sort_by(|a, b| b.0.cmp(&a.0));
+                            let items: Vec<ExpenseSummary> =
+                                rows.into_iter().map(|(_, item)| item).collect();
+
+                            *last_expenses.lock().unwrap() = expenses;
+                            *last_splits.lock().unwrap() = splits;
 
                             ui.set_pending_delete_id("".into());
                             ui.set_expenses(ModelRc::new(VecModel::from(items)));
                         }
                         Err(error) => {
-                            ui.set_status(format!("Could not load expenses: {}", error).into());
+                            ui.set_status(format!("Could not load activity: {}", error).into());
                         }
                     }
                 });
@@ -522,6 +836,43 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
         }
     });
 
+    // DELETE A PAYMENT
+    ui.on_delete_payment({
+        let supabase = supabase.clone();
+        let access_token = access_token.clone();
+        let ui_weak = ui.as_weak();
+
+        move |payment_id| {
+            let payment_id = payment_id.to_string();
+
+            let Some(token) = access_token.lock().unwrap().clone() else {
+                return;
+            };
+
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_status("Deleting payment...".into());
+            }
+
+            let supabase = supabase.clone();
+            let ui_weak = ui_weak.clone();
+
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let result = runtime.block_on(supabase.delete_settlement(&token, &payment_id));
+
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
+                    Ok(()) => {
+                        ui.invoke_load_expenses();
+                        ui.set_status("Payment deleted.".into());
+                    }
+                    Err(error) => {
+                        ui.set_status(format!("Could not delete payment: {}", error).into());
+                    }
+                });
+            });
+        }
+    });
+
     // REVOKE THE INVITE CODES OF THE OPEN GROUP
     ui.on_revoke_invites({
         let supabase = supabase.clone();
@@ -652,6 +1003,9 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_expenses(ModelRc::default());
                 ui.set_balances(ModelRc::default());
+                ui.set_split_rows(ModelRc::default());
+                ui.set_show_expense_form(false);
+                ui.set_editing_expense_id("".into());
                 ui.set_selected_group_name("".into());
                 ui.set_invite_code("".into());
                 ui.set_show_create_form(false);

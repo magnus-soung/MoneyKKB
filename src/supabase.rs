@@ -67,6 +67,7 @@ pub struct ExpenseRecord {
 // One person's share of an expense. Amounts are whole centavos.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SplitRecord {
+    pub expense_id: String,
     pub user_id: String,
     pub amount_cents: i64,
 }
@@ -74,9 +75,11 @@ pub struct SplitRecord {
 // A payment from one member to another. Amounts are whole centavos.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SettlementRecord {
+    pub id: String,
     pub from_user: String,
     pub to_user: String,
     pub amount_cents: i64,
+    pub created_at: String,
 }
 
 impl Supabase {
@@ -92,7 +95,10 @@ impl Supabase {
             .map_err(|_| "SUPABASE_PUBLISHABLE_KEY is missing from .env".to_string())?;
 
         Ok(Self {
-            client: Client::new(),
+            client: Client::builder()
+                .pool_max_idle_per_host(0)
+                .build()
+                .map_err(|e| e.to_string())?,
             url,
             key,
         })
@@ -483,7 +489,7 @@ impl Supabase {
         let response = self
             .client
             .get(format!(
-                "{}/rest/v1/expense_splits?select=user_id,amount_cents&group_id=eq.{}",
+                "{}/rest/v1/expense_splits?select=expense_id,user_id,amount_cents&group_id=eq.{}",
                 self.url, group_id
             ))
             .header("apikey", &self.key)
@@ -501,7 +507,6 @@ impl Supabase {
 
         serde_json::from_str(&text).map_err(|e| format!("Could not read splits: {}", e))
     }
-
 
     // Calls a database function (RPC) and returns the response text.
     async fn call_rpc(
@@ -564,7 +569,7 @@ impl Supabase {
         let response = self
             .client
             .get(format!(
-                "{}/rest/v1/settlements?select=from_user,to_user,amount_cents&group_id=eq.{}",
+                "{}/rest/v1/settlements?select=id,from_user,to_user,amount_cents,created_at&group_id=eq.{}",
                 self.url, group_id
             ))
             .header("apikey", &self.key)
@@ -584,11 +589,7 @@ impl Supabase {
     }
 
     // DELETE AN EXPENSE (the person who added it, or a group admin)
-    pub async fn delete_expense(
-        &self,
-        access_token: &str,
-        expense_id: &str,
-    ) -> Result<(), String> {
+    pub async fn delete_expense(&self, access_token: &str, expense_id: &str) -> Result<(), String> {
         self.call_rpc(
             access_token,
             "delete_expense",
@@ -624,6 +625,56 @@ impl Supabase {
             access_token,
             "leave_group",
             serde_json::json!({ "p_group_id": group_id }),
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    // CREATE OR EDIT AN EXPENSE
+    // expense_id: None for a new expense, Some(id) to edit one.
+    // split_amounts: None for an equal split, Some(amounts) with one amount per person.
+    pub async fn save_expense(
+        &self,
+        access_token: &str,
+        expense_id: Option<&str>,
+        group_id: &str,
+        description: &str,
+        amount_cents: i64,
+        paid_by: &str,
+        split_users: &[String],
+        split_amounts: Option<&[i64]>,
+    ) -> Result<String, String> {
+        let text = self
+            .call_rpc(
+                access_token,
+                "save_expense",
+                serde_json::json!({
+                    "p_expense_id": expense_id,
+                    "p_group_id": group_id,
+                    "p_description": description,
+                    "p_amount_cents": amount_cents,
+                    "p_paid_by": paid_by,
+                    "p_split_users": split_users,
+                    "p_split_amounts": split_amounts,
+                }),
+            )
+            .await?;
+
+        serde_json::from_str::<String>(&text)
+            .map_err(|e| format!("Could not read the saved expense: {}", e))
+    }
+
+    // DELETE A PAYMENT
+    pub async fn delete_settlement(
+        &self,
+        access_token: &str,
+        settlement_id: &str,
+    ) -> Result<(), String> {
+        self.call_rpc(
+            access_token,
+            "delete_settlement",
+            serde_json::json!({ "p_settlement_id": settlement_id }),
         )
         .await?;
 
