@@ -2,6 +2,7 @@
 // the expense form (choose payer, split between chosen people or by exact amounts, edit),
 // the activity list (expenses and payments), balances, payments (settle up),
 // deleting expenses and payments, revoking invite codes, leaving a group and logging out.
+// It also keeps the screen fresh (auto-refresh), keeps the session alive and remembers the login.
 
 use crate::supabase::{ExpenseRecord, GroupRecord, SplitRecord, Supabase};
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -114,7 +116,77 @@ fn show_loaded_groups(
     }
 }
 
-pub(crate) fn install(ui: &MainWindow, shared: Shared) {
+// ---- Saved session ("remember login") ------------------------------------------------------
+// Only the refresh token is saved, in ~/.config/moneykkb/session, readable by your user only.
+
+fn session_path() -> Option<PathBuf> {
+    crate::supabase::config_dir().map(|dir| dir.join("moneykkb").join("session"))
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents.as_bytes())?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    std::fs::write(path, contents)
+}
+
+// Saves the refresh token so the next start can log in without a password.
+pub(crate) fn save_session(refresh_token: &str) {
+    let Some(path) = session_path() else {
+        return;
+    };
+
+    if let Some(folder) = path.parent() {
+        if std::fs::create_dir_all(folder).is_err() {
+            return;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let _ = write_private(&path, refresh_token);
+}
+
+fn load_session() -> Option<String> {
+    let text = std::fs::read_to_string(session_path()?).ok()?;
+    let token = text.trim().to_string();
+
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn clear_session() {
+    if let Some(path) = session_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+// True when the server rejected the saved session (as opposed to a network problem).
+fn session_rejected(error: &str) -> bool {
+    error.starts_with("HTTP 400") || error.starts_with("HTTP 401") || error.starts_with("HTTP 403")
+}
+
+pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
     let Shared {
         supabase,
         groups,
@@ -994,6 +1066,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
             *access_token.lock().unwrap() = None;
             *refresh_token.lock().unwrap() = None;
             *user_id.lock().unwrap() = None;
+            clear_session();
             groups.lock().unwrap().clear();
             *selected_group.borrow_mut() = None;
 
@@ -1018,4 +1091,181 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) {
             }
         }
     });
+
+    let mut timers: Vec<slint::Timer> = Vec::new();
+
+    // AUTO-REFRESH: reload what is on screen every 30 seconds
+    let refresh_timer = slint::Timer::default();
+    refresh_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_secs(30),
+        {
+            let supabase = supabase.clone();
+            let groups = groups.clone();
+            let access_token = access_token.clone();
+            let ui_weak = ui.as_weak();
+
+            move || {
+                let Some(ui) = ui_weak.upgrade() else {
+                    return;
+                };
+
+                if !ui.get_is_authenticated() {
+                    return;
+                }
+
+                if ui.get_selected_group_name().is_empty() {
+                    // Group list screen: reload the groups and their member counts.
+                    let Some(token) = access_token.lock().unwrap().clone() else {
+                        return;
+                    };
+
+                    let supabase = supabase.clone();
+                    let groups = groups.clone();
+                    let ui_weak = ui_weak.clone();
+
+                    std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+                        let result = runtime.block_on(async {
+                            let records = supabase.get_groups(&token).await?;
+                            let counts = supabase.get_member_counts(&token).await?;
+                            Ok::<_, String>((records, counts))
+                        });
+
+                        let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                            // A group may have been opened meanwhile; errors are ignored quietly.
+                            if !ui.get_selected_group_name().is_empty() {
+                                return;
+                            }
+
+                            if let Ok((records, counts)) = result {
+                                show_loaded_groups(&ui, &groups, records, &counts);
+                            }
+                        });
+                    });
+                } else if ui.get_details_tab() == 1 && !ui.get_show_expense_form() {
+                    ui.invoke_load_expenses();
+                } else if ui.get_details_tab() == 2 {
+                    ui.invoke_load_balances();
+                }
+            }
+        },
+    );
+    timers.push(refresh_timer);
+
+    // KEEP THE SESSION ALIVE: get a fresh access token every 30 minutes
+    let token_timer = slint::Timer::default();
+    token_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_secs(30 * 60),
+        {
+            let supabase = supabase.clone();
+            let access_token = access_token.clone();
+            let refresh_token = refresh_token.clone();
+            let ui_weak = ui.as_weak();
+
+            move || {
+                let Some(saved) = refresh_token.lock().unwrap().clone() else {
+                    return;
+                };
+
+                let supabase = supabase.clone();
+                let access_token = access_token.clone();
+                let refresh_token = refresh_token.clone();
+                let ui_weak = ui_weak.clone();
+
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Runtime::new().unwrap();
+                    let result = runtime.block_on(supabase.refresh_session(&saved));
+
+                    let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
+                        Ok(session) => {
+                            if let Some(token) = session.access_token {
+                                *access_token.lock().unwrap() = Some(token);
+                            }
+
+                            if let Some(new_refresh) = session.refresh_token {
+                                save_session(&new_refresh);
+                                *refresh_token.lock().unwrap() = Some(new_refresh);
+                            }
+                        }
+                        Err(error) => {
+                            // Only a rejected session logs you out; a network problem is retried later.
+                            if session_rejected(&error) {
+                                ui.invoke_logout();
+                                ui.set_auth_status("Your session expired. Please log in again.".into());
+                            }
+                        }
+                    });
+                });
+            }
+        },
+    );
+    timers.push(token_timer);
+
+    // RESTORE THE SAVED SESSION (log in without a password when the app starts)
+    if let Some(saved) = load_session() {
+        ui.set_auth_loading(true);
+        ui.set_auth_status("Restoring your session...".into());
+
+        let supabase = supabase.clone();
+        let groups = groups.clone();
+        let access_token = access_token.clone();
+        let refresh_token = refresh_token.clone();
+        let user_id = user_id.clone();
+        let ui_weak = ui.as_weak();
+
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+
+            let result = runtime.block_on(async {
+                let session = supabase.refresh_session(&saved).await?;
+
+                let token = session
+                    .access_token
+                    .clone()
+                    .ok_or_else(|| "HTTP 401: the session has no access token".to_string())?;
+
+                let records = supabase.get_groups(&token).await?;
+                let counts = supabase.get_member_counts(&token).await?;
+                Ok::<_, String>((session, records, counts))
+            });
+
+            let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                ui.set_auth_loading(false);
+
+                match result {
+                    Ok((session, records, counts)) => {
+                        *access_token.lock().unwrap() = session.access_token;
+
+                        if let Some(new_refresh) = session.refresh_token {
+                            save_session(&new_refresh);
+                            *refresh_token.lock().unwrap() = Some(new_refresh);
+                        }
+
+                        *user_id.lock().unwrap() = session.user.map(|user| user.id);
+
+                        show_loaded_groups(&ui, &groups, records, &counts);
+                        ui.set_is_authenticated(true);
+                        ui.set_auth_status("".into());
+                        ui.set_status("Groups loaded.".into());
+                    }
+                    Err(error) => {
+                        if session_rejected(&error) {
+                            clear_session();
+                            ui.set_auth_status("Your saved session expired. Please log in.".into());
+                        } else {
+                            ui.set_auth_status(
+                                format!("Could not restore your session ({}). Please log in.", error)
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    timers
 }

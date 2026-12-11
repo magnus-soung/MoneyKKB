@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=MoneyKKB
+Comment=Shared expense tracker
+Exec=@BIN@
+Terminal=false
+Categories=Office;Finance;

@@ -2,6 +2,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
+use std::path::PathBuf;
 
 #[derive(Clone)]
 pub struct Supabase {
@@ -84,9 +85,26 @@ pub struct SettlementRecord {
 
 impl Supabase {
     pub fn new() -> Result<Self, String> {
-        let env_path = env::current_dir().map_err(|e| e.to_string())?.join(".env");
+        let mut loaded = false;
+        let mut searched: Vec<String> = Vec::new();
 
-        dotenvy::from_path(&env_path).map_err(|e| format!("Could not load .env: {}", e))?;
+        for env_path in env_file_candidates() {
+            searched.push(env_path.display().to_string());
+
+            if env_path.is_file() {
+                dotenvy::from_path(&env_path)
+                    .map_err(|e| format!("Could not load {}: {}", env_path.display(), e))?;
+                loaded = true;
+                break;
+            }
+        }
+
+        if !loaded {
+            return Err(format!(
+                "Could not find .env (looked in: {})",
+                searched.join(", ")
+            ));
+        }
 
         let url = env::var("SUPABASE_URL")
             .map_err(|_| "SUPABASE_URL is missing from .env".to_string())?;
@@ -680,6 +698,60 @@ impl Supabase {
 
         Ok(())
     }
+
+    // GET A NEW ACCESS TOKEN FROM A SAVED REFRESH TOKEN
+    // Errors that start with "HTTP 400/401/403" mean the server rejected the session.
+    pub async fn refresh_session(
+        &self,
+        refresh_token: &str,
+    ) -> Result<crate::auth::AuthResponse, String> {
+        let response = self
+            .client
+            .post(format!("{}/auth/v1/token?grant_type=refresh_token", self.url))
+            .header("apikey", &self.key)
+            .json(&serde_json::json!({ "refresh_token": refresh_token }))
+            .send()
+            .await
+            .map_err(|e| format!("Network error: {}", e))?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|e| format!("Network error: {}", e))?;
+
+        if !status.is_success() {
+            return Err(format!("HTTP {}: {}", status.as_u16(), error_message(&body)));
+        }
+
+        serde_json::from_str(&body).map_err(|e| format!("Could not read the session: {}", e))
+    }
+}
+
+// The folder for per-user settings: $XDG_CONFIG_HOME, or ~/.config.
+pub fn config_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("XDG_CONFIG_HOME") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+
+    env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+}
+
+// The places the .env file is looked for, in order.
+fn env_file_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+
+    if let Ok(dir) = env::current_dir() {
+        paths.push(dir.join(".env"));
+    }
+
+    if let Some(dir) = config_dir() {
+        paths.push(dir.join("moneykkb").join(".env"));
+    }
+
+    paths
 }
 
 // Pulls the human-readable "message" out of a Supabase error body, if there is one.

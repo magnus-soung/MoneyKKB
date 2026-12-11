@@ -427,7 +427,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // EXTRA FEATURES (payments, delete expense, revoke invites, leave group, log out,
     // and the expense and balance lists) live in src/extras.rs
-    extras::install(
+    let _timers = extras::install(
         &ui,
         extras::Shared {
             supabase: supabase.clone(),
@@ -622,6 +622,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
                                 ui.set_is_authenticated(true);
                                 ui.set_auth_status("Login successful!".into());
+                                if let Some(saved) = refresh_token.lock().unwrap().clone() {
+                                    extras::save_session(&saved);
+                                }
                                 ui.set_status("Loading your groups...".into());
 
                                 // Load this user's groups from Supabase on a background thread.
