@@ -4,17 +4,44 @@
 // deleting expenses and payments, revoking invite codes, leaving a group and logging out.
 // It also keeps the screen fresh (auto-refresh), keeps the session alive and remembers the login.
 
-use crate::supabase::{ExpenseRecord, GroupRecord, SplitRecord, Supabase};
+use crate::supabase::{ExpenseInput, ExpenseRecord, FxInfo, GroupRecord, SplitRecord, Supabase};
 use crate::{
-    build_group_summaries, money, BalanceSummary, ExpenseSummary, Group, GroupSummary, MainWindow,
-    SplitRow,
+    BalanceSummary, ExpenseSummary, Group, GroupSummary, MainWindow, SplitRow,
+    build_group_summaries, money,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+
+// Exchange rates already fetched, so the rate service is not asked again for every tap.
+type RateCache = Arc<Mutex<HashMap<String, (std::time::Instant, f64)>>>;
+
+// The exchange rate for 1 `from` in `to`. Rates are kept for 10 minutes.
+async fn cached_rate(
+    supabase: &Supabase,
+    cache: &RateCache,
+    from: &str,
+    to: &str,
+) -> Result<f64, String> {
+    let key = format!("{}>{}", from, to);
+
+    let known = cache.lock().unwrap().get(&key).copied();
+    if let Some((when, rate)) = known {
+        if when.elapsed() < std::time::Duration::from_secs(600) {
+            return Ok(rate);
+        }
+    }
+
+    let rate = supabase.fetch_rate(from, to).await?;
+    cache
+        .lock()
+        .unwrap()
+        .insert(key, (std::time::Instant::now(), rate));
+    Ok(rate)
+}
 
 // Everything the handlers below need from main.rs.
 pub(crate) struct Shared {
@@ -168,11 +195,7 @@ fn load_session() -> Option<String> {
     let text = std::fs::read_to_string(session_path()?).ok()?;
     let token = text.trim().to_string();
 
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
+    if token.is_empty() { None } else { Some(token) }
 }
 
 fn clear_session() {
@@ -201,6 +224,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
     // The expenses and splits of the open group, kept so "Edit" can fill the form.
     let last_expenses: Arc<Mutex<Vec<ExpenseRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let last_splits: Arc<Mutex<Vec<SplitRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let rate_cache: RateCache = Arc::new(Mutex::new(HashMap::new()));
 
     // OPEN THE EXPENSE FORM FOR A NEW EXPENSE
     ui.on_new_expense({
@@ -232,6 +256,9 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
             ui.set_expense_amount("".into());
             ui.set_payer_index(-1);
             ui.set_split_mode(0);
+            ui.set_expense_currency("PHP".into());
+            ui.set_convert_to("".into());
+            ui.set_fx_preview("".into());
             ui.set_editing_expense_id("".into());
             ui.set_show_expense_form(true);
         }
@@ -310,6 +337,15 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
             ui.set_expense_amount(money::format_cents(expense.amount_cents).into());
             ui.set_payer_index(payer_position.unwrap_or(-1));
             ui.set_split_mode(if equal { 0 } else { 1 });
+            ui.set_expense_currency(expense.currency.clone().into());
+            ui.set_convert_to("".into());
+            ui.set_fx_preview("".into());
+            if expense.original_currency.is_some() {
+                ui.set_status(
+                    "This expense was converted. Saving keeps the converted amount and drops the original-amount note."
+                        .into(),
+                );
+            }
             ui.set_editing_expense_id(expense_id.into());
             ui.set_show_expense_form(true);
         }
@@ -365,13 +401,68 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
         }
     });
 
-    // SAVE AN EXPENSE (new or edited)
+    // SHOW THE EXCHANGE RATE FOR THE CHOSEN CONVERSION
+    ui.on_fetch_fx_preview({
+        let supabase = supabase.clone();
+        let rate_cache = rate_cache.clone();
+        let ui_weak = ui.as_weak();
+
+        move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+
+            let from = ui.get_expense_currency().to_string();
+            let to = ui.get_convert_to().to_string();
+
+            if to.is_empty() || from == to {
+                ui.set_fx_preview("".into());
+                return;
+            }
+
+            ui.set_fx_preview("Getting the exchange rate...".into());
+
+            let supabase = supabase.clone();
+            let rate_cache = rate_cache.clone();
+            let ui_weak = ui_weak.clone();
+
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let result = runtime.block_on(cached_rate(&supabase, &rate_cache, &from, &to));
+
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    // Ignore a late answer if the choice changed meanwhile.
+                    if ui.get_expense_currency().as_str() != from
+                        || ui.get_convert_to().as_str() != to
+                    {
+                        return;
+                    }
+
+                    match result {
+                        Ok(rate) => ui.set_fx_preview(
+                            format!(
+                                "1 {} = {:.4} {} (reference rate, saved with the expense)",
+                                from, rate, to
+                            )
+                            .into(),
+                        ),
+                        Err(error) => ui.set_fx_preview(
+                            format!("Could not get the exchange rate: {}", error).into(),
+                        ),
+                    }
+                });
+            });
+        }
+    });
+
+    // SAVE AN EXPENSE (new or edited), optionally converted to another currency
     ui.on_add_expense({
         let supabase = supabase.clone();
         let groups = groups.clone();
         let access_token = access_token.clone();
         let user_id = user_id.clone();
         let selected_group = selected_group.clone();
+        let rate_cache = rate_cache.clone();
         let ui_weak = ui.as_weak();
 
         move |input_description, input_amount, payer_choice| {
@@ -393,6 +484,22 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                     return;
                 }
             };
+
+            // The currency the amount was typed in, and the one to convert it to (if any).
+            let entered_currency = ui.get_expense_currency().to_string();
+
+            if !money::CURRENCIES.contains(&entered_currency.as_str()) {
+                ui.set_status("Choose a currency for the amount.".into());
+                return;
+            }
+
+            let convert_to = ui.get_convert_to().to_string();
+            let convert_target: Option<String> =
+                if convert_to.is_empty() || convert_to == entered_currency {
+                    None
+                } else {
+                    Some(convert_to)
+                };
 
             let Some(group_index) = *selected_group.borrow() else {
                 return;
@@ -463,9 +570,9 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                 if total != amount_cents {
                     ui.set_status(
                         format!(
-                            "The shares add up to ₱{} but the total is ₱{}.",
-                            money::format_cents(total),
-                            money::format_cents(amount_cents)
+                            "The shares add up to {} but the total is {}.",
+                            money::format_money(total, &entered_currency),
+                            money::format_money(amount_cents, &entered_currency)
                         )
                         .into(),
                     );
@@ -499,39 +606,91 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                 return;
             };
 
-            ui.set_status("Saving expense...".into());
+            let working_message = if convert_target.is_some() {
+                "Getting the exchange rate and saving..."
+            } else {
+                "Saving expense..."
+            };
+            ui.set_status(working_message.into());
 
             let supabase = supabase.clone();
+            let rate_cache = rate_cache.clone();
             let ui_weak = ui_weak.clone();
 
             std::thread::spawn(move || {
                 let runtime = tokio::runtime::Runtime::new().unwrap();
-                let result = runtime.block_on(supabase.save_expense(
-                    &token,
-                    editing_id.as_deref(),
-                    &group_id,
-                    &description,
-                    amount_cents,
-                    &payer,
-                    &split_users,
-                    amounts.as_deref(),
-                ));
+
+                let result = runtime.block_on(async {
+                    let mut stored_currency = entered_currency.clone();
+                    let mut stored_amount = amount_cents;
+                    let mut stored_shares = amounts.clone();
+                    let mut fx: Option<FxInfo> = None;
+
+                    // Converting: fetch the rate once and convert the total and every share with it.
+                    if let Some(target) = &convert_target {
+                        let rate =
+                            cached_rate(&supabase, &rate_cache, &entered_currency, target).await?;
+
+                        stored_amount = money::convert_cents(amount_cents, rate)?;
+
+                        stored_shares = match &amounts {
+                            Some(shares) => {
+                                Some(money::convert_shares(shares, rate, stored_amount)?)
+                            }
+                            None => None,
+                        };
+
+                        stored_currency = target.clone();
+
+                        fx = Some(FxInfo {
+                            original_amount_cents: amount_cents,
+                            original_currency: entered_currency.clone(),
+                            rate,
+                        });
+                    }
+
+                    let note = match &fx {
+                        Some(info) => format!(
+                            ", converted from {} at {:.4}",
+                            money::format_money(
+                                info.original_amount_cents,
+                                &info.original_currency
+                            ),
+                            info.rate
+                        ),
+                        None => String::new(),
+                    };
+
+                    let input = ExpenseInput {
+                        expense_id: editing_id,
+                        group_id,
+                        description: description.clone(),
+                        amount_cents: stored_amount,
+                        currency: stored_currency.clone(),
+                        paid_by: payer,
+                        split_users,
+                        split_amounts: stored_shares,
+                        fx,
+                    };
+
+                    supabase.save_expense(&token, &input).await?;
+
+                    Ok::<_, String>(format!(
+                        "Expense saved: {} ({}{}).",
+                        description,
+                        money::format_money(stored_amount, &stored_currency),
+                        note
+                    ))
+                });
 
                 let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
-                    Ok(_) => {
+                    Ok(message) => {
                         ui.set_expense_description("".into());
                         ui.set_expense_amount("".into());
                         ui.set_editing_expense_id("".into());
                         ui.set_show_expense_form(false);
                         ui.invoke_load_expenses();
-                        ui.set_status(
-                            format!(
-                                "Expense saved: {} ({}).",
-                                description,
-                                money::format_cents(amount_cents)
-                            )
-                            .into(),
-                        );
+                        ui.set_status(message.into());
                     }
                     Err(error) => {
                         ui.set_status(format!("Could not save expense: {}", error).into());
@@ -598,15 +757,28 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                                         id: expense.id.clone().into(),
                                         kind: 0,
                                         description: expense.description.clone().into(),
-                                        amount_text: format!(
-                                            "₱{}",
-                                            money::format_cents(expense.amount_cents)
+                                        amount_text: money::format_money(
+                                            expense.amount_cents,
+                                            &expense.currency,
                                         )
                                         .into(),
                                         paid_text: format!(
-                                            "Paid by {} · {}",
+                                            "Paid by {} · {}{}",
                                             name_of(&group, &expense.paid_by),
-                                            local_date(&expense.created_at)
+                                            local_date(&expense.created_at),
+                                            match (
+                                                &expense.original_currency,
+                                                expense.original_amount_cents,
+                                                expense.fx_rate,
+                                            ) {
+                                                (Some(currency), Some(cents), Some(rate)) =>
+                                                    format!(
+                                                        " · from {} at {:.4}",
+                                                        money::format_money(cents, currency),
+                                                        rate
+                                                    ),
+                                                _ => String::new(),
+                                            }
                                         )
                                         .into(),
                                     },
@@ -625,9 +797,9 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                                             name_of(&group, &payment.to_user)
                                         )
                                         .into(),
-                                        amount_text: format!(
-                                            "₱{}",
-                                            money::format_cents(payment.amount_cents)
+                                        amount_text: money::format_money(
+                                            payment.amount_cents,
+                                            &payment.currency,
                                         )
                                         .into(),
                                         paid_text: format!(
@@ -658,7 +830,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
         }
     });
 
-    // LOAD THE BALANCES OF THE OPEN GROUP (expenses and payments)
+    // LOAD THE BALANCES OF THE OPEN GROUP (one set of balances per currency)
     ui.on_load_balances({
         let supabase = supabase.clone();
         let groups = groups.clone();
@@ -701,66 +873,119 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
 
                     match result {
                         Ok((expenses, splits, settlements)) => {
-                            let mut paid: Vec<(String, i64)> = expenses
+                            // Which currency each expense is in.
+                            let currency_of: HashMap<String, String> = expenses
                                 .iter()
-                                .map(|expense| (expense.paid_by.clone(), expense.amount_cents))
+                                .map(|expense| (expense.id.clone(), expense.currency.clone()))
                                 .collect();
 
-                            let mut owed: Vec<(String, i64)> = splits
-                                .iter()
-                                .map(|split| (split.user_id.clone(), split.amount_cents))
-                                .collect();
+                            // Per currency: what each person paid and what each person owes.
+                            let mut per_currency: HashMap<
+                                String,
+                                (Vec<(String, i64)>, Vec<(String, i64)>),
+                            > = HashMap::new();
+
+                            for expense in &expenses {
+                                per_currency
+                                    .entry(expense.currency.clone())
+                                    .or_default()
+                                    .0
+                                    .push((expense.paid_by.clone(), expense.amount_cents));
+                            }
+
+                            for split in &splits {
+                                if let Some(currency) = currency_of.get(&split.expense_id) {
+                                    per_currency
+                                        .entry(currency.clone())
+                                        .or_default()
+                                        .1
+                                        .push((split.user_id.clone(), split.amount_cents));
+                                }
+                            }
 
                             // A payment moves money from the payer to the receiver.
-                            for settlement in &settlements {
-                                paid.push((settlement.from_user.clone(), settlement.amount_cents));
-                                owed.push((settlement.to_user.clone(), settlement.amount_cents));
+                            for payment in &settlements {
+                                let entry =
+                                    per_currency.entry(payment.currency.clone()).or_default();
+                                entry
+                                    .0
+                                    .push((payment.from_user.clone(), payment.amount_cents));
+                                entry
+                                    .1
+                                    .push((payment.to_user.clone(), payment.amount_cents));
                             }
 
-                            let mut balances = money::compute_balances(&paid, &owed);
+                            // Currencies in a fixed order (PHP, USD, HKD), then any others.
+                            let mut currencies: Vec<String> =
+                                per_currency.keys().cloned().collect();
+                            currencies.sort_by_key(|currency| {
+                                (
+                                    money::CURRENCIES
+                                        .iter()
+                                        .position(|known| *known == currency.as_str())
+                                        .unwrap_or(usize::MAX),
+                                    currency.clone(),
+                                )
+                            });
 
-                            // Members who have no expenses yet are settled up.
-                            for member_id in &group.member_ids {
-                                balances.entry(member_id.clone()).or_insert(0);
-                            }
+                            let mut items: Vec<BalanceSummary> = Vec::new();
+                            let mut with_balance: HashSet<String> = HashSet::new();
 
-                            // Biggest amount owed first, then by id.
-                            let mut rows: Vec<(String, i64)> = balances.into_iter().collect();
-                            rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                            for currency in &currencies {
+                                let (paid, owed) = &per_currency[currency];
+                                let balances = money::compute_balances(paid, owed);
 
-                            let items: Vec<BalanceSummary> = rows
-                                .into_iter()
-                                .map(|(id, cents)| {
+                                // Biggest amount owed first, then by id.
+                                let mut rows: Vec<(String, i64)> = balances
+                                    .into_iter()
+                                    .filter(|(_, cents)| *cents != 0)
+                                    .collect();
+                                rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+                                for (id, cents) in rows {
+                                    with_balance.insert(id.clone());
                                     let name = name_of(&group, &id);
 
                                     let (text, kind) = if cents > 0 {
                                         (
                                             format!(
-                                                "{} is owed ₱{}",
+                                                "{} is owed {}",
                                                 name,
-                                                money::format_cents(cents)
+                                                money::format_money(cents, currency)
                                             ),
                                             1,
                                         )
-                                    } else if cents < 0 {
+                                    } else {
                                         (
                                             format!(
-                                                "{} owes ₱{}",
+                                                "{} owes {}",
                                                 name,
-                                                money::format_cents(-cents)
+                                                money::format_money(-cents, currency)
                                             ),
                                             -1,
                                         )
-                                    } else {
-                                        (format!("{} is settled up", name), 0)
                                     };
 
-                                    BalanceSummary {
+                                    items.push(BalanceSummary {
                                         text: text.into(),
                                         kind,
-                                    }
-                                })
-                                .collect();
+                                    });
+                                }
+                            }
+
+                            // Members with nothing to pay or receive in any currency.
+                            for member_id in &group.member_ids {
+                                if !with_balance.contains(member_id) {
+                                    items.push(BalanceSummary {
+                                        text: format!(
+                                            "{} is settled up",
+                                            name_of(&group, member_id)
+                                        )
+                                        .into(),
+                                        kind: 0,
+                                    });
+                                }
+                            }
 
                             ui.set_balances(ModelRc::new(VecModel::from(items)));
                         }
@@ -783,6 +1008,18 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
         let ui_weak = ui.as_weak();
 
         move |input_amount, recipient_choice| {
+            let currency = match ui_weak.upgrade() {
+                Some(ui) => ui.get_settle_currency().to_string(),
+                None => return,
+            };
+
+            if !money::CURRENCIES.contains(&currency.as_str()) {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_status("Choose a currency for the payment.".into());
+                }
+                return;
+            }
+
             let amount_cents = match money::parse_pesos_to_cents(&input_amount.to_string()) {
                 Ok(cents) => cents,
                 Err(message) => {
@@ -852,6 +1089,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                     &me,
                     &recipient,
                     amount_cents,
+                    &currency,
                 ));
 
                 let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
@@ -859,8 +1097,11 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                         ui.set_settle_amount("".into());
                         ui.invoke_load_balances();
                         ui.set_status(
-                            format!("Payment recorded: ₱{}.", money::format_cents(amount_cents))
-                                .into(),
+                            format!(
+                                "Payment recorded: {}.",
+                                money::format_money(amount_cents, &currency)
+                            )
+                            .into(),
                         );
                     }
                     Err(error) => {
@@ -1077,6 +1318,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                 ui.set_expenses(ModelRc::default());
                 ui.set_balances(ModelRc::default());
                 ui.set_split_rows(ModelRc::default());
+                ui.set_fx_preview("".into());
                 ui.set_show_expense_form(false);
                 ui.set_editing_expense_id("".into());
                 ui.set_selected_group_name("".into());
@@ -1194,7 +1436,9 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                             // Only a rejected session logs you out; a network problem is retried later.
                             if session_rejected(&error) {
                                 ui.invoke_logout();
-                                ui.set_auth_status("Your session expired. Please log in again.".into());
+                                ui.set_auth_status(
+                                    "Your session expired. Please log in again.".into(),
+                                );
                             }
                         }
                     });
@@ -1257,8 +1501,11 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                             ui.set_auth_status("Your saved session expired. Please log in.".into());
                         } else {
                             ui.set_auth_status(
-                                format!("Could not restore your session ({}). Please log in.", error)
-                                    .into(),
+                                format!(
+                                    "Could not restore your session ({}). Please log in.",
+                                    error
+                                )
+                                .into(),
                             );
                         }
                     }

@@ -170,6 +170,25 @@ export component MainWindow inherits Window {
     in-out property <int> split_mode: 0;
     in-out property <bool> show_expense_form: false;
     in-out property <string> editing_expense_id: "";
+    in-out property <string> expense_currency: "PHP";
+    in-out property <string> convert_to: "";
+    in-out property <string> fx_preview: "";
+    in-out property <string> settle_currency: "PHP";
+
+    // The next conversion choice when tapping the convert button:
+    // keep -> first other currency -> second other currency -> keep.
+    function next_convert(entered: string, current: string) -> string {
+        if (current == "") {
+            return entered == "PHP" ? "USD" : "PHP";
+        }
+        if (entered == "PHP") {
+            return current == "USD" ? "HKD" : "";
+        }
+        if (entered == "USD") {
+            return current == "PHP" ? "HKD" : "";
+        }
+        return current == "PHP" ? "USD" : "";
+    }
     in-out property <string> expense_description: "";
     in-out property <string> expense_amount: "";
     in-out property <bool> show_join_form: false;
@@ -191,6 +210,7 @@ export component MainWindow inherits Window {
     callback toggle_split(int);
     callback set_split_amount(int, string);
     callback delete_payment(string);
+    callback fetch_fx_preview();
     callback add_expense(string, string, int);
     callback join_group(string);
 
@@ -786,7 +806,7 @@ export component MainWindow inherits Window {
                     }
 
                     InputField {
-                        placeholder: "Amount in pesos (e.g. 250.50)";
+                        placeholder: "Amount (e.g. 250.50)";
                         text <=> root.expense_amount;
                     }
 
@@ -796,6 +816,33 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.payer_index = root.payer_index + 1 >= root.current_members.length ? -1 : root.payer_index + 1;
                         }
+                    }
+
+                    PillButton {
+                        text: "Amount is in: " + root.expense_currency + " (tap to change)";
+
+                        clicked => {
+                            root.expense_currency = root.expense_currency == "PHP" ? "USD" : (root.expense_currency == "USD" ? "HKD" : "PHP");
+                            root.convert_to = "";
+                            root.fx_preview = "";
+                        }
+                    }
+
+                    PillButton {
+                        text: root.convert_to == "" ? "Keep as " + root.expense_currency + " (tap to convert)" : "Convert to " + root.convert_to + " (tap to change)";
+                        primary: root.convert_to != "";
+
+                        clicked => {
+                            root.convert_to = root.next_convert(root.expense_currency, root.convert_to);
+                            root.fetch_fx_preview();
+                        }
+                    }
+
+                    if root.fx_preview != "" : Text {
+                        text: root.fx_preview;
+                        font-size: 12px;
+                        color: #718096;
+                        wrap: word-wrap;
                     }
 
                     HorizontalLayout {
@@ -946,8 +993,16 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    PillButton {
+                        text: "Currency: " + root.settle_currency + " (tap to change)";
+
+                        clicked => {
+                            root.settle_currency = root.settle_currency == "PHP" ? "USD" : (root.settle_currency == "USD" ? "HKD" : "PHP");
+                        }
+                    }
+
                     InputField {
-                        placeholder: "Amount in pesos (e.g. 50)";
+                        placeholder: "Amount (e.g. 50)";
                         text <=> root.settle_amount;
                     }
 

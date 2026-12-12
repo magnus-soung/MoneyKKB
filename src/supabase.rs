@@ -61,8 +61,12 @@ pub struct ExpenseRecord {
     pub id: String,
     pub description: String,
     pub amount_cents: i64,
+    pub currency: String,
     pub paid_by: String,
     pub created_at: String,
+    pub original_amount_cents: Option<i64>,
+    pub original_currency: Option<String>,
+    pub fx_rate: Option<f64>,
 }
 
 // One person's share of an expense. Amounts are whole centavos.
@@ -80,6 +84,7 @@ pub struct SettlementRecord {
     pub from_user: String,
     pub to_user: String,
     pub amount_cents: i64,
+    pub currency: String,
     pub created_at: String,
 }
 
@@ -479,7 +484,7 @@ impl Supabase {
         let response = self
             .client
             .get(format!(
-                "{}/rest/v1/expenses?select=id,description,amount_cents,paid_by,created_at&group_id=eq.{}&order=created_at.desc",
+                "{}/rest/v1/expenses?select=id,description,amount_cents,currency,paid_by,created_at,original_amount_cents,original_currency,fx_rate&group_id=eq.{}&order=created_at.desc",
                 self.url, group_id
             ))
             .header("apikey", &self.key)
@@ -554,7 +559,7 @@ impl Supabase {
         Ok(text)
     }
 
-    // RECORD A PAYMENT BETWEEN TWO MEMBERS
+    // RECORD A PAYMENT BETWEEN TWO MEMBERS, in one currency
     pub async fn add_settlement(
         &self,
         access_token: &str,
@@ -562,6 +567,7 @@ impl Supabase {
         from_user: &str,
         to_user: &str,
         amount_cents: i64,
+        currency: &str,
     ) -> Result<(), String> {
         self.call_rpc(
             access_token,
@@ -571,6 +577,7 @@ impl Supabase {
                 "p_from": from_user,
                 "p_to": to_user,
                 "p_amount_cents": amount_cents,
+                "p_currency": currency,
             }),
         )
         .await?;
@@ -587,7 +594,7 @@ impl Supabase {
         let response = self
             .client
             .get(format!(
-                "{}/rest/v1/settlements?select=id,from_user,to_user,amount_cents,created_at&group_id=eq.{}",
+                "{}/rest/v1/settlements?select=id,from_user,to_user,amount_cents,currency,created_at&group_id=eq.{}",
                 self.url, group_id
             ))
             .header("apikey", &self.key)
@@ -649,38 +656,111 @@ impl Supabase {
         Ok(())
     }
 
-    // CREATE OR EDIT AN EXPENSE
-    // expense_id: None for a new expense, Some(id) to edit one.
-    // split_amounts: None for an equal split, Some(amounts) with one amount per person.
+    // CREATE OR EDIT AN EXPENSE (in one currency, optionally remembering a conversion)
     pub async fn save_expense(
         &self,
         access_token: &str,
-        expense_id: Option<&str>,
-        group_id: &str,
-        description: &str,
-        amount_cents: i64,
-        paid_by: &str,
-        split_users: &[String],
-        split_amounts: Option<&[i64]>,
+        input: &ExpenseInput,
     ) -> Result<String, String> {
         let text = self
             .call_rpc(
                 access_token,
                 "save_expense",
                 serde_json::json!({
-                    "p_expense_id": expense_id,
-                    "p_group_id": group_id,
-                    "p_description": description,
-                    "p_amount_cents": amount_cents,
-                    "p_paid_by": paid_by,
-                    "p_split_users": split_users,
-                    "p_split_amounts": split_amounts,
+                    "p_expense_id": input.expense_id,
+                    "p_group_id": input.group_id,
+                    "p_description": input.description,
+                    "p_amount_cents": input.amount_cents,
+                    "p_currency": input.currency,
+                    "p_paid_by": input.paid_by,
+                    "p_split_users": input.split_users,
+                    "p_split_amounts": input.split_amounts,
+                    "p_original_amount_cents": input.fx.as_ref().map(|fx| fx.original_amount_cents),
+                    "p_original_currency": input.fx.as_ref().map(|fx| fx.original_currency.clone()),
+                    "p_fx_rate": input.fx.as_ref().map(|fx| fx.rate),
                 }),
             )
             .await?;
 
         serde_json::from_str::<String>(&text)
             .map_err(|e| format!("Could not read the saved expense: {}", e))
+    }
+
+    // GET THE CURRENT EXCHANGE RATE: how much 1 `from` is worth in `to`.
+    // This calls the free Frankfurter service. Only the currency codes are sent there;
+    // the Supabase key and your login token are never sent to it.
+    pub async fn fetch_rate(&self, from: &str, to: &str) -> Result<f64, String> {
+        let urls = [
+            format!(
+                "https://api.frankfurter.dev/v2/rate/{}/{}",
+                from.to_lowercase(),
+                to.to_lowercase()
+            ),
+            format!(
+                "https://api.frankfurter.dev/v1/latest?base={}&symbols={}",
+                from.to_uppercase(),
+                to.to_uppercase()
+            ),
+        ];
+
+        let mut last_error = String::from("no answer");
+
+        for url in urls {
+            let response = match self
+                .client
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(e) => {
+                    last_error = format!("could not reach the service ({})", e);
+                    continue;
+                }
+            };
+
+            let status = response.status();
+
+            let text = match response.text().await {
+                Ok(text) => text,
+                Err(e) => {
+                    last_error = e.to_string();
+                    continue;
+                }
+            };
+
+            if !status.is_success() {
+                last_error = format!("the service answered HTTP {}", status.as_u16());
+                continue;
+            }
+
+            let value: serde_json::Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(e) => {
+                    last_error = format!("unreadable answer ({})", e);
+                    continue;
+                }
+            };
+
+            // Either {"rate": 58.2} or {"rates": {"PHP": 58.2}}.
+            let rate = value
+                .get("rate")
+                .and_then(|rate| rate.as_f64())
+                .or_else(|| {
+                    value
+                        .get("rates")
+                        .and_then(|rates| rates.get(to.to_uppercase()))
+                        .and_then(|rate| rate.as_f64())
+                });
+
+            match rate {
+                Some(rate) if rate.is_finite() && rate > 0.0 => return Ok(rate),
+                _ => last_error = "the answer had no usable rate".to_string(),
+            }
+        }
+
+        Err(format!("Exchange rate unavailable: {}", last_error))
     }
 
     // DELETE A PAYMENT
@@ -759,6 +839,28 @@ fn env_file_candidates() -> Vec<PathBuf> {
     }
 
     paths
+}
+
+// Exchange-rate details stored with a converted expense.
+#[derive(Debug, Clone)]
+pub struct FxInfo {
+    pub original_amount_cents: i64,
+    pub original_currency: String,
+    pub rate: f64,
+}
+
+// Everything needed to create or edit an expense. Amounts are whole centavos.
+#[derive(Debug, Clone)]
+pub struct ExpenseInput {
+    pub expense_id: Option<String>,
+    pub group_id: String,
+    pub description: String,
+    pub amount_cents: i64,
+    pub currency: String,
+    pub paid_by: String,
+    pub split_users: Vec<String>,
+    pub split_amounts: Option<Vec<i64>>,
+    pub fx: Option<FxInfo>,
 }
 
 // Pulls the human-readable "message" out of a Supabase error body, if there is one.

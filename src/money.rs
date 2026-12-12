@@ -70,9 +70,115 @@ pub fn compute_balances(
     balances
 }
 
+/// The currencies the app supports.
+pub const CURRENCIES: [&str; 3] = ["PHP", "USD", "HKD"];
+
+/// The symbol shown before an amount of this currency.
+pub fn currency_symbol(currency: &str) -> &'static str {
+    match currency {
+        "PHP" => "₱",
+        "USD" => "$",
+        "HKD" => "HK$",
+        _ => "",
+    }
+}
+
+/// An amount with its currency, e.g. 25050 PHP -> "₱250.50", -150 USD -> "-$1.50".
+/// Unknown currencies are shown with their code after the amount.
+pub fn format_money(cents: i64, currency: &str) -> String {
+    let text = format_cents(cents);
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text.as_str()),
+    };
+
+    let symbol = currency_symbol(currency);
+
+    if symbol.is_empty() {
+        format!("{}{} {}", sign, digits, currency)
+    } else {
+        format!("{}{}{}", sign, symbol, digits)
+    }
+}
+
+/// Converts centavos with an exchange rate: round(cents x rate).
+/// This is the only place where floating point touches money, and it is rounded right away.
+pub fn convert_cents(cents: i64, rate: f64) -> Result<i64, String> {
+    if !rate.is_finite() || rate <= 0.0 {
+        return Err("The exchange rate is not valid.".to_string());
+    }
+
+    let converted = (cents as f64 * rate).round();
+
+    if !converted.is_finite() || converted.abs() >= 9.0e15 {
+        return Err("That amount is too large to convert.".to_string());
+    }
+
+    Ok(converted as i64)
+}
+
+/// Converts every share with the same rate, then fixes rounding so the shares add up to `total`
+/// exactly (the difference of a few centavos goes to the largest share).
+pub fn convert_shares(shares: &[i64], rate: f64, total: i64) -> Result<Vec<i64>, String> {
+    let mut converted = shares
+        .iter()
+        .map(|share| convert_cents(*share, rate))
+        .collect::<Result<Vec<i64>, String>>()?;
+
+    let difference = total - converted.iter().sum::<i64>();
+
+    let largest = converted
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, value)| **value)
+        .map(|(index, _)| index);
+
+    if let Some(index) = largest {
+        converted[index] += difference;
+
+        if converted[index] < 0 {
+            return Err("Could not split the converted amount.".to_string());
+        }
+    }
+
+    Ok(converted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_money_with_symbols() {
+        assert_eq!(format_money(25050, "PHP"), "₱250.50");
+        assert_eq!(format_money(1000, "USD"), "$10.00");
+        assert_eq!(format_money(5, "HKD"), "HK$0.05");
+        assert_eq!(format_money(-150, "USD"), "-$1.50");
+        assert_eq!(format_money(100, "EUR"), "1.00 EUR");
+    }
+
+    #[test]
+    fn converts_cents_with_a_rate() {
+        assert_eq!(convert_cents(1000, 58.25), Ok(58250));
+        assert_eq!(convert_cents(10000, 0.0172), Ok(172));
+        assert!(convert_cents(100, 0.0).is_err());
+        assert!(convert_cents(100, -1.0).is_err());
+        assert!(convert_cents(100, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn converted_shares_add_up_to_the_total() {
+        let total = convert_cents(10000, 58.25).unwrap();
+        assert_eq!(
+            convert_shares(&[3000, 7000], 58.25, total),
+            Ok(vec![174750, 407750])
+        );
+
+        // Rounding each share can drift from the converted total; the largest share absorbs it.
+        let total = convert_cents(3, 0.5).unwrap();
+        let shares = convert_shares(&[1, 1, 1], 0.5, total).unwrap();
+        assert_eq!(shares.iter().sum::<i64>(), total);
+    }
 
     #[test]
     fn parses_valid_amounts() {
