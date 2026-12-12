@@ -707,7 +707,10 @@ impl Supabase {
     ) -> Result<crate::auth::AuthResponse, String> {
         let response = self
             .client
-            .post(format!("{}/auth/v1/token?grant_type=refresh_token", self.url))
+            .post(format!(
+                "{}/auth/v1/token?grant_type=refresh_token",
+                self.url
+            ))
             .header("apikey", &self.key)
             .json(&serde_json::json!({ "refresh_token": refresh_token }))
             .send()
@@ -721,7 +724,11 @@ impl Supabase {
             .map_err(|e| format!("Network error: {}", e))?;
 
         if !status.is_success() {
-            return Err(format!("HTTP {}: {}", status.as_u16(), error_message(&body)));
+            return Err(format!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                error_message(&body)
+            ));
         }
 
         serde_json::from_str(&body).map_err(|e| format!("Could not read the session: {}", e))
