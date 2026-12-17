@@ -113,6 +113,11 @@ component AmountField inherits Rectangle {
     }
 }
 
+export struct CurrencyOption {
+    code: string,
+    name: string,
+}
+
 export struct SplitRow {
     name: string,
     selected: bool,
@@ -174,6 +179,9 @@ export component MainWindow inherits Window {
     in-out property <string> convert_to: "";
     in-out property <string> fx_preview: "";
     in-out property <string> settle_currency: "PHP";
+    in-out property <int> picker_target: 0;
+    in-out property <string> currency_filter: "";
+    in-out property <[CurrencyOption]> currency_options: [];
 
     // The next conversion choice when tapping the convert button:
     // keep -> first other currency -> second other currency -> keep.
@@ -211,6 +219,9 @@ export component MainWindow inherits Window {
     callback set_split_amount(int, string);
     callback delete_payment(string);
     callback fetch_fx_preview();
+    callback open_currency_picker(int);
+    callback filter_currencies(string);
+    callback pick_currency(string);
     callback add_expense(string, string, int);
     callback join_group(string);
 
@@ -819,12 +830,10 @@ export component MainWindow inherits Window {
                     }
 
                     PillButton {
-                        text: "Amount is in: " + root.expense_currency + " (tap to change)";
+                        text: "Amount is in: " + root.expense_currency + " (tap to choose)";
 
                         clicked => {
-                            root.expense_currency = root.expense_currency == "PHP" ? "USD" : (root.expense_currency == "USD" ? "HKD" : "PHP");
-                            root.convert_to = "";
-                            root.fx_preview = "";
+                            root.open_currency_picker(1);
                         }
                     }
 
@@ -833,8 +842,7 @@ export component MainWindow inherits Window {
                         primary: root.convert_to != "";
 
                         clicked => {
-                            root.convert_to = root.next_convert(root.expense_currency, root.convert_to);
-                            root.fetch_fx_preview();
+                            root.open_currency_picker(2);
                         }
                     }
 
@@ -994,10 +1002,10 @@ export component MainWindow inherits Window {
                     }
 
                     PillButton {
-                        text: "Currency: " + root.settle_currency + " (tap to change)";
+                        text: "Currency: " + root.settle_currency + " (tap to choose)";
 
                         clicked => {
-                            root.settle_currency = root.settle_currency == "PHP" ? "USD" : (root.settle_currency == "USD" ? "HKD" : "PHP");
+                            root.open_currency_picker(3);
                         }
                     }
 
@@ -1181,6 +1189,63 @@ export component MainWindow inherits Window {
             font-size: 11px;
             color: #718096;
             wrap: word-wrap;
+        }
+    }
+    // CURRENCY PICKER (covers the window while open)
+    if root.picker_target != 0 : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #F4F6FA;
+
+        // Catches taps so nothing underneath reacts.
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+            alignment: start;
+
+            Text {
+                text: root.picker_target == 2 ? "Convert to which currency?" : "Choose a currency";
+                font-size: 20px;
+                font-weight: 700;
+                color: #172B46;
+            }
+
+            AmountField {
+                placeholder: "Search by code or name (e.g. EUR, yen)";
+
+                edited(value) => {
+                    root.filter_currencies(value);
+                }
+            }
+
+            ScrollView {
+                height: 600px;
+
+                VerticalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    for option in root.currency_options : PillButton {
+                        text: option.code == "" ? option.name : option.code + "  ·  " + option.name;
+
+                        clicked => {
+                            root.pick_currency(option.code);
+                        }
+                    }
+                }
+            }
+
+            PillButton {
+                text: "Cancel";
+
+                clicked => {
+                    root.picker_target = 0;
+                }
+            }
         }
     }
 }

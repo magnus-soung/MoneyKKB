@@ -70,8 +70,13 @@ pub fn compute_balances(
     balances
 }
 
-/// The currencies the app supports.
+/// The currencies listed first (and in this order) in the picker and in balances.
 pub const CURRENCIES: [&str; 3] = ["PHP", "USD", "HKD"];
+
+/// True for a 3-letter uppercase code such as "USD", which is the shape the database accepts.
+pub fn is_currency_code(code: &str) -> bool {
+    code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_uppercase())
+}
 
 /// The symbol shown before an amount of this currency.
 pub fn currency_symbol(currency: &str) -> &'static str {
@@ -79,6 +84,15 @@ pub fn currency_symbol(currency: &str) -> &'static str {
         "PHP" => "₱",
         "USD" => "$",
         "HKD" => "HK$",
+        "EUR" => "€",
+        "GBP" => "£",
+        "JPY" => "¥",
+        "CNY" => "CN¥",
+        "AUD" => "A$",
+        "CAD" => "C$",
+        "NZD" => "NZ$",
+        "SGD" => "S$",
+        "TWD" => "NT$",
         _ => "",
     }
 }
@@ -149,12 +163,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recognises_currency_codes() {
+        assert!(is_currency_code("EUR"));
+        assert!(!is_currency_code("eur"));
+        assert!(!is_currency_code("US"));
+        assert!(!is_currency_code("USDT"));
+        assert!(!is_currency_code("U$D"));
+    }
+
+    #[test]
+    fn formats_other_currencies() {
+        assert_eq!(format_money(1050, "EUR"), "€10.50");
+        assert_eq!(format_money(100000, "JPY"), "¥1000.00");
+        assert_eq!(format_money(100, "THB"), "1.00 THB");
+    }
+
+    #[test]
     fn formats_money_with_symbols() {
         assert_eq!(format_money(25050, "PHP"), "₱250.50");
         assert_eq!(format_money(1000, "USD"), "$10.00");
         assert_eq!(format_money(5, "HKD"), "HK$0.05");
         assert_eq!(format_money(-150, "USD"), "-$1.50");
-        assert_eq!(format_money(100, "EUR"), "1.00 EUR");
+        assert_eq!(format_money(100, "THB"), "1.00 THB");
     }
 
     #[test]

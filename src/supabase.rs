@@ -686,6 +686,48 @@ impl Supabase {
             .map_err(|e| format!("Could not read the saved expense: {}", e))
     }
 
+    // LOAD THE CURRENCIES THE EXCHANGE-RATE SERVICE KNOWS (metals and crypto are left out)
+    pub async fn fetch_currencies(&self) -> Result<Vec<CurrencyInfo>, String> {
+        let response = self
+            .client
+            .get("https://api.frankfurter.dev/v2/currencies")
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach the exchange-rate service: {}", e))?;
+
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.to_string())?;
+
+        if !status.is_success() {
+            return Err(format!(
+                "The exchange-rate service answered HTTP {}",
+                status.as_u16()
+            ));
+        }
+
+        let rows: Vec<CurrencyRow> = serde_json::from_str(&text)
+            .map_err(|e| format!("Could not read the currency list: {}", e))?;
+
+        let mut list: Vec<CurrencyInfo> = rows
+            .into_iter()
+            .filter(|row| {
+                row.kind == "currency"
+                    && row.iso_code.len() == 3
+                    && row.iso_code.bytes().all(|byte| byte.is_ascii_uppercase())
+            })
+            .map(|row| CurrencyInfo {
+                code: row.iso_code,
+                name: row.name,
+            })
+            .collect();
+
+        list.sort_by(|a, b| a.code.cmp(&b.code));
+        list.dedup_by(|a, b| a.code == b.code);
+
+        Ok(list)
+    }
+
     // GET THE CURRENT EXCHANGE RATE: how much 1 `from` is worth in `to`.
     // This calls the free Frankfurter service. Only the currency codes are sent there;
     // the Supabase key and your login token are never sent to it.
@@ -861,6 +903,22 @@ pub struct ExpenseInput {
     pub split_users: Vec<String>,
     pub split_amounts: Option<Vec<i64>>,
     pub fx: Option<FxInfo>,
+}
+
+// A currency offered in the currency picker.
+#[derive(Debug, Clone)]
+pub struct CurrencyInfo {
+    pub code: String,
+    pub name: String,
+}
+
+// One row of the exchange-rate service's currency list.
+#[derive(Deserialize)]
+struct CurrencyRow {
+    iso_code: String,
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 // Pulls the human-readable "message" out of a Supabase error body, if there is one.

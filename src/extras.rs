@@ -4,10 +4,12 @@
 // deleting expenses and payments, revoking invite codes, leaving a group and logging out.
 // It also keeps the screen fresh (auto-refresh), keeps the session alive and remembers the login.
 
-use crate::supabase::{ExpenseInput, ExpenseRecord, FxInfo, GroupRecord, SplitRecord, Supabase};
+use crate::supabase::{
+    CurrencyInfo, ExpenseInput, ExpenseRecord, FxInfo, GroupRecord, SplitRecord, Supabase,
+};
 use crate::{
-    BalanceSummary, ExpenseSummary, Group, GroupSummary, MainWindow, SplitRow,
-    build_group_summaries, money,
+    build_group_summaries, money, BalanceSummary, ExpenseSummary, Group, GroupSummary, MainWindow,
+    CurrencyOption, SplitRow,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -41,6 +43,122 @@ async fn cached_rate(
         .unwrap()
         .insert(key, (std::time::Instant::now(), rate));
     Ok(rate)
+}
+
+// The currencies offered in the picker: (loaded, list). The list starts with a short built-in
+// one and is replaced by the full list from the exchange-rate service once it has been downloaded.
+type Catalogue = Arc<Mutex<(bool, Vec<CurrencyInfo>)>>;
+
+fn fallback_currencies() -> Vec<CurrencyInfo> {
+    [
+        ("PHP", "Philippine Peso"),
+        ("USD", "United States Dollar"),
+        ("HKD", "Hong Kong Dollar"),
+        ("EUR", "Euro"),
+        ("GBP", "Pound Sterling"),
+        ("JPY", "Japanese Yen"),
+        ("CNY", "Chinese Renminbi Yuan"),
+        ("SGD", "Singapore Dollar"),
+        ("AUD", "Australian Dollar"),
+        ("CAD", "Canadian Dollar"),
+        ("KRW", "South Korean Won"),
+        ("TWD", "New Taiwan Dollar"),
+        ("THB", "Thai Baht"),
+        ("MYR", "Malaysian Ringgit"),
+        ("IDR", "Indonesian Rupiah"),
+        ("VND", "Vietnamese Dong"),
+        ("INR", "Indian Rupee"),
+        ("AED", "United Arab Emirates Dirham"),
+        ("SAR", "Saudi Riyal"),
+        ("CHF", "Swiss Franc"),
+        ("NZD", "New Zealand Dollar"),
+    ]
+    .iter()
+    .map(|(code, name)| CurrencyInfo {
+        code: code.to_string(),
+        name: name.to_string(),
+    })
+    .collect()
+}
+
+// The rows shown in the currency picker for what was typed in the search box.
+// target 2 = "convert to": the currency being converted from is left out, and a
+// "keep as it is" row comes first.
+fn picker_options(catalogue: &Catalogue, filter: &str, target: i32, entered: &str) -> Vec<CurrencyOption> {
+    let needle = filter.trim().to_lowercase();
+    let all = catalogue.lock().unwrap().1.clone();
+
+    let mut matches: Vec<CurrencyInfo> = all
+        .into_iter()
+        .filter(|currency| !(target == 2 && currency.code == entered))
+        .filter(|currency| {
+            needle.is_empty()
+                || currency.code.to_lowercase().contains(&needle)
+                || currency.name.to_lowercase().contains(&needle)
+        })
+        .collect();
+
+    // PHP, USD and HKD first, then everything else from A to Z.
+    matches.sort_by_key(|currency| {
+        (
+            money::CURRENCIES
+                .iter()
+                .position(|known| *known == currency.code.as_str())
+                .unwrap_or(usize::MAX),
+            currency.code.clone(),
+        )
+    });
+
+    let mut options: Vec<CurrencyOption> = Vec::new();
+
+    if target == 2 && needle.is_empty() {
+        options.push(CurrencyOption {
+            code: "".into(),
+            name: format!("Keep as {} (no conversion)", entered).into(),
+        });
+    }
+
+    options.extend(matches.into_iter().map(|currency| CurrencyOption {
+        code: currency.code.into(),
+        name: currency.name.into(),
+    }));
+
+    options
+}
+
+// Fills the picker list in the window from the search box and the catalogue.
+fn refresh_picker(ui: &MainWindow, catalogue: &Catalogue) {
+    let options = picker_options(
+        catalogue,
+        ui.get_currency_filter().as_str(),
+        ui.get_picker_target(),
+        ui.get_expense_currency().as_str(),
+    );
+
+    ui.set_currency_options(ModelRc::new(VecModel::from(options)));
+}
+
+// Downloads the full currency list in the background (silently keeps the built-in list on failure).
+fn load_catalogue(supabase: &Supabase, catalogue: &Catalogue, ui_weak: &slint::Weak<MainWindow>) {
+    let supabase = supabase.clone();
+    let catalogue = catalogue.clone();
+    let ui_weak = ui_weak.clone();
+
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        if let Ok(list) = runtime.block_on(supabase.fetch_currencies()) {
+            if !list.is_empty() {
+                *catalogue.lock().unwrap() = (true, list);
+
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    if ui.get_picker_target() != 0 {
+                        refresh_picker(&ui, &catalogue);
+                    }
+                });
+            }
+        }
+    });
 }
 
 // Everything the handlers below need from main.rs.
@@ -195,7 +313,11 @@ fn load_session() -> Option<String> {
     let text = std::fs::read_to_string(session_path()?).ok()?;
     let token = text.trim().to_string();
 
-    if token.is_empty() { None } else { Some(token) }
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
 }
 
 fn clear_session() {
@@ -225,6 +347,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
     let last_expenses: Arc<Mutex<Vec<ExpenseRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let last_splits: Arc<Mutex<Vec<SplitRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let rate_cache: RateCache = Arc::new(Mutex::new(HashMap::new()));
+    let catalogue: Catalogue = Arc::new(Mutex::new((false, fallback_currencies())));
 
     // OPEN THE EXPENSE FORM FOR A NEW EXPENSE
     ui.on_new_expense({
@@ -401,6 +524,73 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
         }
     });
 
+    // OPEN THE CURRENCY PICKER (1 = amount currency, 2 = convert to, 3 = payment currency)
+    ui.on_open_currency_picker({
+        let supabase = supabase.clone();
+        let catalogue = catalogue.clone();
+        let ui_weak = ui.as_weak();
+
+        move |target| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+
+            ui.set_currency_filter("".into());
+            ui.set_picker_target(target);
+            refresh_picker(&ui, &catalogue);
+
+            // If the full list has not been downloaded yet, try again now.
+            let loaded = catalogue.lock().unwrap().0;
+            if !loaded {
+                load_catalogue(&supabase, &catalogue, &ui_weak);
+            }
+        }
+    });
+
+    // NARROW THE CURRENCY LIST TO WHAT WAS TYPED
+    ui.on_filter_currencies({
+        let catalogue = catalogue.clone();
+        let ui_weak = ui.as_weak();
+
+        move |text| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+
+            ui.set_currency_filter(text);
+            refresh_picker(&ui, &catalogue);
+        }
+    });
+
+    // A CURRENCY WAS TAPPED IN THE LIST
+    ui.on_pick_currency({
+        let ui_weak = ui.as_weak();
+
+        move |code| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+
+            match ui.get_picker_target() {
+                1 => {
+                    ui.set_expense_currency(code);
+                    ui.set_convert_to("".into());
+                    ui.set_fx_preview("".into());
+                }
+                2 => {
+                    ui.set_convert_to(code);
+                    ui.invoke_fetch_fx_preview();
+                }
+                3 => {
+                    ui.set_settle_currency(code);
+                }
+                _ => {}
+            }
+
+            ui.set_picker_target(0);
+        }
+    });
+
     // SHOW THE EXCHANGE RATE FOR THE CHOSEN CONVERSION
     ui.on_fetch_fx_preview({
         let supabase = supabase.clone();
@@ -432,9 +622,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
 
                 let _ = ui_weak.upgrade_in_event_loop(move |ui| {
                     // Ignore a late answer if the choice changed meanwhile.
-                    if ui.get_expense_currency().as_str() != from
-                        || ui.get_convert_to().as_str() != to
-                    {
+                    if ui.get_expense_currency().as_str() != from || ui.get_convert_to().as_str() != to {
                         return;
                     }
 
@@ -488,7 +676,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
             // The currency the amount was typed in, and the one to convert it to (if any).
             let entered_currency = ui.get_expense_currency().to_string();
 
-            if !money::CURRENCIES.contains(&entered_currency.as_str()) {
+            if !money::is_currency_code(&entered_currency) {
                 ui.set_status("Choose a currency for the amount.".into());
                 return;
             }
@@ -628,15 +816,12 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
 
                     // Converting: fetch the rate once and convert the total and every share with it.
                     if let Some(target) = &convert_target {
-                        let rate =
-                            cached_rate(&supabase, &rate_cache, &entered_currency, target).await?;
+                        let rate = cached_rate(&supabase, &rate_cache, &entered_currency, target).await?;
 
                         stored_amount = money::convert_cents(amount_cents, rate)?;
 
                         stored_shares = match &amounts {
-                            Some(shares) => {
-                                Some(money::convert_shares(shares, rate, stored_amount)?)
-                            }
+                            Some(shares) => Some(money::convert_shares(shares, rate, stored_amount)?),
                             None => None,
                         };
 
@@ -652,10 +837,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                     let note = match &fx {
                         Some(info) => format!(
                             ", converted from {} at {:.4}",
-                            money::format_money(
-                                info.original_amount_cents,
-                                &info.original_currency
-                            ),
+                            money::format_money(info.original_amount_cents, &info.original_currency),
                             info.rate
                         ),
                         None => String::new(),
@@ -771,12 +953,11 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                                                 expense.original_amount_cents,
                                                 expense.fx_rate,
                                             ) {
-                                                (Some(currency), Some(cents), Some(rate)) =>
-                                                    format!(
-                                                        " · from {} at {:.4}",
-                                                        money::format_money(cents, currency),
-                                                        rate
-                                                    ),
+                                                (Some(currency), Some(cents), Some(rate)) => format!(
+                                                    " · from {} at {:.4}",
+                                                    money::format_money(cents, currency),
+                                                    rate
+                                                ),
                                                 _ => String::new(),
                                             }
                                         )
@@ -880,10 +1061,8 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                                 .collect();
 
                             // Per currency: what each person paid and what each person owes.
-                            let mut per_currency: HashMap<
-                                String,
-                                (Vec<(String, i64)>, Vec<(String, i64)>),
-                            > = HashMap::new();
+                            let mut per_currency: HashMap<String, (Vec<(String, i64)>, Vec<(String, i64)>)> =
+                                HashMap::new();
 
                             for expense in &expenses {
                                 per_currency
@@ -905,19 +1084,13 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
 
                             // A payment moves money from the payer to the receiver.
                             for payment in &settlements {
-                                let entry =
-                                    per_currency.entry(payment.currency.clone()).or_default();
-                                entry
-                                    .0
-                                    .push((payment.from_user.clone(), payment.amount_cents));
-                                entry
-                                    .1
-                                    .push((payment.to_user.clone(), payment.amount_cents));
+                                let entry = per_currency.entry(payment.currency.clone()).or_default();
+                                entry.0.push((payment.from_user.clone(), payment.amount_cents));
+                                entry.1.push((payment.to_user.clone(), payment.amount_cents));
                             }
 
                             // Currencies in a fixed order (PHP, USD, HKD), then any others.
-                            let mut currencies: Vec<String> =
-                                per_currency.keys().cloned().collect();
+                            let mut currencies: Vec<String> = per_currency.keys().cloned().collect();
                             currencies.sort_by_key(|currency| {
                                 (
                                     money::CURRENCIES
@@ -936,10 +1109,8 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                                 let balances = money::compute_balances(paid, owed);
 
                                 // Biggest amount owed first, then by id.
-                                let mut rows: Vec<(String, i64)> = balances
-                                    .into_iter()
-                                    .filter(|(_, cents)| *cents != 0)
-                                    .collect();
+                                let mut rows: Vec<(String, i64)> =
+                                    balances.into_iter().filter(|(_, cents)| *cents != 0).collect();
                                 rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
                                 for (id, cents) in rows {
@@ -977,11 +1148,8 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                             for member_id in &group.member_ids {
                                 if !with_balance.contains(member_id) {
                                     items.push(BalanceSummary {
-                                        text: format!(
-                                            "{} is settled up",
-                                            name_of(&group, member_id)
-                                        )
-                                        .into(),
+                                        text: format!("{} is settled up", name_of(&group, member_id))
+                                            .into(),
                                         kind: 0,
                                     });
                                 }
@@ -1013,7 +1181,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                 None => return,
             };
 
-            if !money::CURRENCIES.contains(&currency.as_str()) {
+            if !money::is_currency_code(&currency) {
                 if let Some(ui) = ui_weak.upgrade() {
                     ui.set_status("Choose a currency for the payment.".into());
                 }
@@ -1319,6 +1487,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                 ui.set_balances(ModelRc::default());
                 ui.set_split_rows(ModelRc::default());
                 ui.set_fx_preview("".into());
+                ui.set_picker_target(0);
                 ui.set_show_expense_form(false);
                 ui.set_editing_expense_id("".into());
                 ui.set_selected_group_name("".into());
@@ -1333,6 +1502,9 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
             }
         }
     });
+
+    // Download the full currency list in the background.
+    load_catalogue(&supabase, &catalogue, &ui.as_weak());
 
     let mut timers: Vec<slint::Timer> = Vec::new();
 
@@ -1436,9 +1608,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                             // Only a rejected session logs you out; a network problem is retried later.
                             if session_rejected(&error) {
                                 ui.invoke_logout();
-                                ui.set_auth_status(
-                                    "Your session expired. Please log in again.".into(),
-                                );
+                                ui.set_auth_status("Your session expired. Please log in again.".into());
                             }
                         }
                     });
@@ -1501,11 +1671,8 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                             ui.set_auth_status("Your saved session expired. Please log in.".into());
                         } else {
                             ui.set_auth_status(
-                                format!(
-                                    "Could not restore your session ({}). Please log in.",
-                                    error
-                                )
-                                .into(),
+                                format!("Could not restore your session ({}). Please log in.", error)
+                                    .into(),
                             );
                         }
                     }
