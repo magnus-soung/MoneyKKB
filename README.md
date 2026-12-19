@@ -12,7 +12,8 @@ Amounts are stored as whole centavos, so there is no floating-point money anywhe
 - Sign up and log in with email (email confirmation supported); the session is remembered
 - Groups with owner/admin/member roles, joined with expiring invite codes
 - Expenses split equally between chosen people or by exact amounts; edit and delete
-- Payments between members (settle up); balances show who owes whom
+- Expenses and payments in any currency, optionally converted at the day's exchange rate
+- Payments between members (settle up); balances show who owes whom, per currency
 - Leave a group (only when settled up), revoke invite codes, log out
 
 ## Setup
@@ -21,13 +22,10 @@ Amounts are stored as whole centavos, so there is no floating-point money anywhe
 
 1. Create a Supabase project and note the project URL and the publishable key
    (Project Settings > API).
-2. Create the base schema: the tables `profiles`, `groups` and `group_members`, their
-   row-level-security policies, the `private.is_group_member`, `private.is_group_admin`,
-   `private.is_group_owner` and `private.can_view_profile` helper functions, and the trigger
-   `moneykkb_add_creator_as_owner` that adds a group's creator as its owner.
-   (These are not exported into `sql/` yet.)
-3. Run the files in `sql/` in order in the Supabase SQL Editor:
-   `02_invites.sql`, `03_expenses.sql`, `04_payments_and_more.sql`, `05_save_expense.sql`.
+2. Run `sql/00_base.sql` in the SQL Editor. It creates the tables `profiles`, `groups` and `group_members`, the helper functions and row-level-security policies, and two triggers (one creates a profile for every new user, one makes a group's creator its owner).
+3. Then run the other files in `sql/` in order:
+   `02_invites.sql`, `03_expenses.sql`, `04_payments_and_more.sql`, `05_save_expense.sql`,
+   `06_currencies.sql`, `07_any_currency.sql`.
 4. If you use email confirmation, check the Auth settings for the site URL and redirects.
 
 ### 2. Configuration
