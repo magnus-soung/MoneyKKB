@@ -16,8 +16,6 @@ pub struct Supabase {
 pub struct GroupRecord {
     pub id: String,
     pub name: String,
-    pub currency: String,
-    pub created_by: String,
 }
 
 // Data sent when creating a group.
@@ -431,48 +429,6 @@ impl Supabase {
         }
 
         Ok(())
-    }
-
-    // ADD AN EXPENSE (split equally between the given people)
-    pub async fn add_expense(
-        &self,
-        access_token: &str,
-        group_id: &str,
-        description: &str,
-        amount_cents: i64,
-        paid_by: &str,
-        split_users: &[String],
-    ) -> Result<String, String> {
-        let body = serde_json::json!({
-            "p_group_id": group_id,
-            "p_description": description,
-            "p_amount_cents": amount_cents,
-            "p_paid_by": paid_by,
-            "p_split_users": split_users,
-        })
-        .to_string();
-
-        let response = self
-            .client
-            .post(format!("{}/rest/v1/rpc/add_expense", self.url))
-            .header("apikey", &self.key)
-            .header("Content-Type", "application/json")
-            .bearer_auth(access_token)
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| format!("Could not add expense: {}", e))?;
-
-        let status = response.status();
-        let text = response.text().await.map_err(|e| e.to_string())?;
-
-        if !status.is_success() {
-            return Err(error_message(&text));
-        }
-
-        // The function returns the id of the new expense.
-        serde_json::from_str::<String>(&text)
-            .map_err(|e| format!("Could not read the new expense: {}", e))
     }
 
     // LOAD A GROUP'S EXPENSES (newest first)

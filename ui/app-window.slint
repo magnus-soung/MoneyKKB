@@ -183,20 +183,6 @@ export component MainWindow inherits Window {
     in-out property <string> currency_filter: "";
     in-out property <[CurrencyOption]> currency_options: [];
 
-    // The next conversion choice when tapping the convert button:
-    // keep -> first other currency -> second other currency -> keep.
-    function next_convert(entered: string, current: string) -> string {
-        if (current == "") {
-            return entered == "PHP" ? "USD" : "PHP";
-        }
-        if (entered == "PHP") {
-            return current == "USD" ? "HKD" : "";
-        }
-        if (entered == "USD") {
-            return current == "PHP" ? "HKD" : "";
-        }
-        return current == "PHP" ? "USD" : "";
-    }
     in-out property <string> expense_description: "";
     in-out property <string> expense_amount: "";
     in-out property <bool> show_join_form: false;

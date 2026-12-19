@@ -17,14 +17,12 @@ struct SignInRequest {
 pub struct AuthResponse {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
-    pub token_type: Option<String>,
     pub user: Option<AuthUser>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AuthUser {
     pub id: String,
-    pub email: Option<String>,
 }
 
 impl Supabase {

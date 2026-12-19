@@ -8,8 +8,8 @@ use crate::supabase::{
     CurrencyInfo, ExpenseInput, ExpenseRecord, FxInfo, GroupRecord, SplitRecord, Supabase,
 };
 use crate::{
-    build_group_summaries, money, BalanceSummary, ExpenseSummary, Group, GroupSummary, MainWindow,
-    CurrencyOption, SplitRow,
+    BalanceSummary, CurrencyOption, ExpenseSummary, Group, GroupSummary, MainWindow, SplitRow,
+    build_group_summaries, money,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -84,7 +84,12 @@ fn fallback_currencies() -> Vec<CurrencyInfo> {
 // The rows shown in the currency picker for what was typed in the search box.
 // target 2 = "convert to": the currency being converted from is left out, and a
 // "keep as it is" row comes first.
-fn picker_options(catalogue: &Catalogue, filter: &str, target: i32, entered: &str) -> Vec<CurrencyOption> {
+fn picker_options(
+    catalogue: &Catalogue,
+    filter: &str,
+    target: i32,
+    entered: &str,
+) -> Vec<CurrencyOption> {
     let needle = filter.trim().to_lowercase();
     let all = catalogue.lock().unwrap().1.clone();
 
@@ -206,7 +211,7 @@ fn local_date(timestamp: &str) -> String {
 // One row per group member for the "split between" part of the expense form.
 // With `existing` (when editing) the people who share the expense are ticked and
 // their amounts are filled in; without it everybody is ticked.
-fn split_rows_for(group: &Group, existing: Option<&[SplitRecord]>) -> Vec<SplitRow> {
+fn split_rows_for(group: &Group, existing: Option<&[SplitRecord]>, digits: u32) -> Vec<SplitRow> {
     group
         .member_ids
         .iter()
@@ -219,7 +224,7 @@ fn split_rows_for(group: &Group, existing: Option<&[SplitRecord]>) -> Vec<SplitR
             };
 
             let amount = share
-                .map(|s| money::format_cents(s.amount_cents))
+                .map(|s| money::format_amount(s.amount_cents, digits))
                 .unwrap_or_default();
 
             SplitRow {
@@ -313,11 +318,7 @@ fn load_session() -> Option<String> {
     let text = std::fs::read_to_string(session_path()?).ok()?;
     let token = text.trim().to_string();
 
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
+    if token.is_empty() { None } else { Some(token) }
 }
 
 fn clear_session() {
@@ -374,7 +375,9 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                 return;
             }
 
-            ui.set_split_rows(ModelRc::new(VecModel::from(split_rows_for(&group, None))));
+            ui.set_split_rows(ModelRc::new(VecModel::from(split_rows_for(
+                &group, None, 2,
+            ))));
             ui.set_expense_description("".into());
             ui.set_expense_amount("".into());
             ui.set_payer_index(-1);
@@ -455,9 +458,13 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
             ui.set_split_rows(ModelRc::new(VecModel::from(split_rows_for(
                 &group,
                 Some(&splits),
+                money::minor_digits(&expense.currency),
             ))));
             ui.set_expense_description(expense.description.clone().into());
-            ui.set_expense_amount(money::format_cents(expense.amount_cents).into());
+            ui.set_expense_amount(
+                money::format_amount(expense.amount_cents, money::minor_digits(&expense.currency))
+                    .into(),
+            );
             ui.set_payer_index(payer_position.unwrap_or(-1));
             ui.set_split_mode(if equal { 0 } else { 1 });
             ui.set_expense_currency(expense.currency.clone().into());
@@ -622,7 +629,9 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
 
                 let _ = ui_weak.upgrade_in_event_loop(move |ui| {
                     // Ignore a late answer if the choice changed meanwhile.
-                    if ui.get_expense_currency().as_str() != from || ui.get_convert_to().as_str() != to {
+                    if ui.get_expense_currency().as_str() != from
+                        || ui.get_convert_to().as_str() != to
+                    {
                         return;
                     }
 
@@ -665,14 +674,6 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                 return;
             }
 
-            let amount_cents = match money::parse_pesos_to_cents(&input_amount.to_string()) {
-                Ok(cents) => cents,
-                Err(message) => {
-                    ui.set_status(message.into());
-                    return;
-                }
-            };
-
             // The currency the amount was typed in, and the one to convert it to (if any).
             let entered_currency = ui.get_expense_currency().to_string();
 
@@ -680,6 +681,17 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                 ui.set_status("Choose a currency for the amount.".into());
                 return;
             }
+
+            let entered_digits = money::minor_digits(&entered_currency);
+
+            let amount_cents = match money::parse_amount(&input_amount.to_string(), entered_digits)
+            {
+                Ok(cents) => cents,
+                Err(message) => {
+                    ui.set_status(message.into());
+                    return;
+                }
+            };
 
             let convert_to = ui.get_convert_to().to_string();
             let convert_target: Option<String> =
@@ -731,7 +743,7 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                 split_users.push(member_id.clone());
 
                 if exact {
-                    match money::parse_pesos_to_cents(row.amount.as_str()) {
+                    match money::parse_amount(row.amount.as_str(), entered_digits) {
                         Ok(cents) => split_amounts.push(cents),
                         Err(_) => {
                             ui.set_status(
@@ -816,12 +828,26 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
 
                     // Converting: fetch the rate once and convert the total and every share with it.
                     if let Some(target) = &convert_target {
-                        let rate = cached_rate(&supabase, &rate_cache, &entered_currency, target).await?;
+                        let rate =
+                            cached_rate(&supabase, &rate_cache, &entered_currency, target).await?;
 
-                        stored_amount = money::convert_cents(amount_cents, rate)?;
+                        let target_digits = money::minor_digits(target);
+
+                        stored_amount = money::convert_minor(
+                            amount_cents,
+                            rate,
+                            entered_digits,
+                            target_digits,
+                        )?;
 
                         stored_shares = match &amounts {
-                            Some(shares) => Some(money::convert_shares(shares, rate, stored_amount)?),
+                            Some(shares) => Some(money::convert_shares_minor(
+                                shares,
+                                rate,
+                                stored_amount,
+                                entered_digits,
+                                target_digits,
+                            )?),
                             None => None,
                         };
 
@@ -837,7 +863,10 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                     let note = match &fx {
                         Some(info) => format!(
                             ", converted from {} at {:.4}",
-                            money::format_money(info.original_amount_cents, &info.original_currency),
+                            money::format_money(
+                                info.original_amount_cents,
+                                &info.original_currency
+                            ),
                             info.rate
                         ),
                         None => String::new(),
@@ -953,11 +982,12 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                                                 expense.original_amount_cents,
                                                 expense.fx_rate,
                                             ) {
-                                                (Some(currency), Some(cents), Some(rate)) => format!(
-                                                    " · from {} at {:.4}",
-                                                    money::format_money(cents, currency),
-                                                    rate
-                                                ),
+                                                (Some(currency), Some(cents), Some(rate)) =>
+                                                    format!(
+                                                        " · from {} at {:.4}",
+                                                        money::format_money(cents, currency),
+                                                        rate
+                                                    ),
                                                 _ => String::new(),
                                             }
                                         )
@@ -1061,8 +1091,10 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                                 .collect();
 
                             // Per currency: what each person paid and what each person owes.
-                            let mut per_currency: HashMap<String, (Vec<(String, i64)>, Vec<(String, i64)>)> =
-                                HashMap::new();
+                            let mut per_currency: HashMap<
+                                String,
+                                (Vec<(String, i64)>, Vec<(String, i64)>),
+                            > = HashMap::new();
 
                             for expense in &expenses {
                                 per_currency
@@ -1084,13 +1116,19 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
 
                             // A payment moves money from the payer to the receiver.
                             for payment in &settlements {
-                                let entry = per_currency.entry(payment.currency.clone()).or_default();
-                                entry.0.push((payment.from_user.clone(), payment.amount_cents));
-                                entry.1.push((payment.to_user.clone(), payment.amount_cents));
+                                let entry =
+                                    per_currency.entry(payment.currency.clone()).or_default();
+                                entry
+                                    .0
+                                    .push((payment.from_user.clone(), payment.amount_cents));
+                                entry
+                                    .1
+                                    .push((payment.to_user.clone(), payment.amount_cents));
                             }
 
                             // Currencies in a fixed order (PHP, USD, HKD), then any others.
-                            let mut currencies: Vec<String> = per_currency.keys().cloned().collect();
+                            let mut currencies: Vec<String> =
+                                per_currency.keys().cloned().collect();
                             currencies.sort_by_key(|currency| {
                                 (
                                     money::CURRENCIES
@@ -1109,8 +1147,10 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                                 let balances = money::compute_balances(paid, owed);
 
                                 // Biggest amount owed first, then by id.
-                                let mut rows: Vec<(String, i64)> =
-                                    balances.into_iter().filter(|(_, cents)| *cents != 0).collect();
+                                let mut rows: Vec<(String, i64)> = balances
+                                    .into_iter()
+                                    .filter(|(_, cents)| *cents != 0)
+                                    .collect();
                                 rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
                                 for (id, cents) in rows {
@@ -1148,8 +1188,11 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                             for member_id in &group.member_ids {
                                 if !with_balance.contains(member_id) {
                                     items.push(BalanceSummary {
-                                        text: format!("{} is settled up", name_of(&group, member_id))
-                                            .into(),
+                                        text: format!(
+                                            "{} is settled up",
+                                            name_of(&group, member_id)
+                                        )
+                                        .into(),
                                         kind: 0,
                                     });
                                 }
@@ -1188,7 +1231,10 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                 return;
             }
 
-            let amount_cents = match money::parse_pesos_to_cents(&input_amount.to_string()) {
+            let amount_cents = match money::parse_amount(
+                &input_amount.to_string(),
+                money::minor_digits(&currency),
+            ) {
                 Ok(cents) => cents,
                 Err(message) => {
                     if let Some(ui) = ui_weak.upgrade() {
@@ -1608,7 +1654,9 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                             // Only a rejected session logs you out; a network problem is retried later.
                             if session_rejected(&error) {
                                 ui.invoke_logout();
-                                ui.set_auth_status("Your session expired. Please log in again.".into());
+                                ui.set_auth_status(
+                                    "Your session expired. Please log in again.".into(),
+                                );
                             }
                         }
                     });
@@ -1671,8 +1719,11 @@ pub(crate) fn install(ui: &MainWindow, shared: Shared) -> Vec<slint::Timer> {
                             ui.set_auth_status("Your saved session expired. Please log in.".into());
                         } else {
                             ui.set_auth_status(
-                                format!("Could not restore your session ({}). Please log in.", error)
-                                    .into(),
+                                format!(
+                                    "Could not restore your session ({}). Please log in.",
+                                    error
+                                )
+                                .into(),
                             );
                         }
                     }
